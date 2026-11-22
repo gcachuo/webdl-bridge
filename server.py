@@ -9,10 +9,10 @@ Endpoints:
   GET /f/<web_id>                (serve extracted video, supports Range)
   GET /healthz
 
-Latency budget: /stream answers within ~12s always (AIOStreams kills slow
-addons). Torznab queries run in parallel with hard timeouts and results are
-cached 15min. Hosters are resolved on demand via TorBox (optional background
-prefetch via PREFETCH=true).
+Latency budget: /stream answers within ~12-14s always (AIOStreams kills slow
+addons). Torznab queries run with hard timeouts and results are cached 15min.
+Hosters are resolved on demand via TorBox (optional background prefetch via
+PREFETCH=true).
 """
 
 import base64
@@ -43,7 +43,7 @@ RESOLVE_FAILFAST = int(os.environ.get("RESOLVE_FAILFAST", "5"))
 BG_RESOLVE_TIMEOUT = int(os.environ.get("BG_RESOLVE_TIMEOUT", str(max(RESOLVE_TIMEOUT, 900))))
 DATA_DIR = os.environ.get("DATA_DIR", "/app/data")
 STATE_FILE = os.path.join(DATA_DIR, "links.json")
-TORZNAB_TIMEOUT = int(os.environ.get("TORZNAB_TIMEOUT", "8"))
+TORZNAB_TIMEOUT = int(os.environ.get("TORZNAB_TIMEOUT", "10"))
 STREAM_TTL = int(os.environ.get("STREAM_TTL", "900"))
 PREFETCH = os.environ.get("PREFETCH", "false").lower() == "true"
 UA = "webdl-bridge/1.0"
@@ -66,6 +66,9 @@ _jobs = {}           # link -> threading.Event (in-flight resolve)
 _extract_locks = {}  # web_id -> threading.Lock (dedup download+extract)
 _stream_cache = {}   # req_id -> (ts, streams)
 _failed = {}         # link -> ts of permanent resolve failure
+_meta_cache = {}     # (media_type, ext_id) -> (ts, meta)
+_caps_cache = {}     # indexer -> (ts, {"tv_available": bool, "supports_ep": bool})
+_torznab_cache = {}  # cache_key -> (ts, items)
 _season_meta_cache = {}  # (tmdb_id, season) -> (ts, episodes)
 _lock = threading.Lock()
 _pool = concurrent.futures.ThreadPoolExecutor(max_workers=16)
@@ -170,6 +173,13 @@ def _tmdb_meta_fields(r):
 
 def cinemeta_meta(media_type, ext_id):
     """Resolve title/year via TMDB (tmdb:<id> direct or tt<imdb> via /find)."""
+    now = time.time()
+    with _lock:
+        cached = _meta_cache.get((media_type, ext_id))
+        if cached and (now - cached[0] < 86400):
+            return dict(cached[1])
+
+    res = {}
     api = os.environ.get("TMDB_API", "")
     if api:
         if ext_id.startswith("tmdb:"):
@@ -180,7 +190,7 @@ def cinemeta_meta(media_type, ext_id):
                     f"https://api.themoviedb.org/3/{ep_type}/{tmdb_id}?api_key={api}&language=es-MX",
                     timeout=8))
                 if data:
-                    return _tmdb_meta_fields(data)
+                    res = _tmdb_meta_fields(data)
             except Exception as e:
                 log(f"tmdb lookup failed for {ext_id}: {e}")
         else:
@@ -190,17 +200,26 @@ def cinemeta_meta(media_type, ext_id):
                     timeout=8))
                 results = (data.get("tv_results") or []) if media_type == "series" else (data.get("movie_results") or [])
                 if results:
-                    return _tmdb_meta_fields(results[0])
+                    res = _tmdb_meta_fields(results[0])
             except Exception as e:
                 log(f"tmdb find failed for {ext_id}: {e}")
-    try:
-        d = json.loads(http_get(
-            f"https://v3-cinemeta.strem.io/meta/{'series' if media_type == 'series' else 'movie'}/{ext_id}.json",
-            timeout=8))
-        return d.get("meta") or {}
-    except Exception as e:
-        log(f"cinemeta failed for {ext_id}: {e}")
-        return {}
+    if not res:
+        try:
+            d = json.loads(http_get(
+                f"https://v3-cinemeta.strem.io/meta/{'series' if media_type == 'series' else 'movie'}/{ext_id}.json",
+                timeout=8))
+            res = d.get("meta") or {}
+        except Exception as e:
+            log(f"cinemeta failed for {ext_id}: {e}")
+            res = {}
+
+    if res and (res.get("name") or res.get("title")):
+        with _lock:
+            _meta_cache[(media_type, ext_id)] = (time.time(), res)
+            if len(_meta_cache) > 500:
+                _meta_cache.clear()
+
+    return res
 
 
 def tmdb_season_episodes(tmdb_id, season):
@@ -259,7 +278,45 @@ def build_paired_episode_map(episodes):
     return ep_map, cur_ep, len(episodes)
 
 
-def torznab_items(indexer, params, errors=None):
+def indexer_caps(indexer):
+    """Query Torznab t=caps to inspect indexer capabilities (e.g. tv-search & supportedParams)."""
+    now = time.time()
+    with _lock:
+        cached = _caps_cache.get(indexer)
+        if cached and (now - cached[0] < 21600):
+            return dict(cached[1])
+    url = f"{JACKETT_URL}/api/v2.0/indexers/{indexer}/results/torznab/api?apikey={JACKETT_APIKEY}&t=caps"
+    caps = {"tv_available": True, "supports_ep": True}
+    try:
+        xml = http_get(url, timeout=4)
+        root = ET.fromstring(xml)
+        tv_el = root.find(".//searching/tv-search")
+        if tv_el is not None:
+            avail = (tv_el.attrib.get("available") or "yes").strip().lower()
+            caps["tv_available"] = (avail != "no")
+            params_str = tv_el.attrib.get("supportedParams") or ""
+            params = {p.strip().lower() for p in params_str.split(",") if p.strip()}
+            if params:
+                caps["supports_ep"] = ("ep" in params)
+        with _lock:
+            _caps_cache[indexer] = (now, caps)
+            if len(_caps_cache) > 100:
+                _caps_cache.clear()
+    except Exception as e:
+        log(f"t=caps failed for {indexer}: {e}")
+        with _lock:
+            _caps_cache[indexer] = (now - 21600 + 60, caps)
+    return dict(caps)
+
+
+def torznab_items(indexer, params, errors=None, cache_key=None):
+    now = time.time()
+    if cache_key is not None:
+        with _lock:
+            cached = _torznab_cache.get(cache_key)
+            if cached and (now - cached[0] < STREAM_TTL):
+                return [dict(it) for it in cached[1]]
+
     qs = {"apikey": JACKETT_APIKEY, "extended": "1", "limit": "100", **params}
     url = f"{JACKETT_URL}/api/v2.0/indexers/{indexer}/results/torznab/api?{urllib.parse.urlencode(qs)}"
     try:
@@ -299,6 +356,13 @@ def torznab_items(indexer, params, errors=None):
             if a.attrib.get("name") == "category" and a.attrib.get("value")
         ]
         items.append({"title": tag("title"), "link": link, "size": tag("size"), "kind": kind, "indexer": indexer, "cats": cats})
+
+    if cache_key is not None:
+        with _lock:
+            _torznab_cache[cache_key] = (now, items)
+            if len(_torznab_cache) > 1000:
+                _torznab_cache.clear()
+
     return items
 
 
@@ -700,6 +764,17 @@ def clean_stream_title(raw_title):
     return t.strip(" .")
 
 
+def _search_pack_indexer(indexer, titles, media_type, year, errors):
+    """Sequentially query titles for a pack indexer that lacks per-episode search, stopping on match."""
+    items = []
+    for t in titles:
+        res = torznab_items(indexer, {"t": "tvsearch", "q": t, "limit": 500}, errors, cache_key=(indexer, "tv_pack", t.lower()))
+        items.extend(res)
+        if any(item_matches_request(it, media_type, titles, year) for it in res):
+            break
+    return items
+
+
 def streams_for(media_type, req_id):
     with _lock:
         hit = _stream_cache.get(req_id)
@@ -729,26 +804,65 @@ def streams_for(media_type, req_id):
         orig = (meta.get("original_name") or "").strip()
         titles = [t for t in dict.fromkeys([orig, name]) if t]
 
+        caps_futs = {ix: _pool.submit(indexer_caps, ix) for ix in INDEXERS}
         season_fut = None
         if media_type == "series" and season is not None and meta.get("tmdb_id"):
             season_fut = _pool.submit(tmdb_season_episodes, meta.get("tmdb_id"), season)
 
-        queries = []
-        for indexer in INDEXERS:
-            for t in titles:
-                if media_type == "series" and season is not None:
-                    queries.append((indexer, {"t": "tvsearch", "q": t, "season": season, "ep": episode, "limit": 500}))
-                else:
-                    queries.append((indexer, {"t": "search", "q": f"{t} {year}".strip(), "limit": 500}))
-                    queries.append((indexer, {"t": "search", "q": t, "limit": 500}))
+        caps_by_ix = {}
+        for ix, fut in caps_futs.items():
+            try:
+                caps_by_ix[ix] = fut.result(timeout=4.5)
+            except Exception as e:
+                log(f"caps error for {ix}: {e}")
+                caps_by_ix[ix] = {"tv_available": True, "supports_ep": True}
 
         seen, found, skipped, errors = set(), [], 0, []
-        futures = [_pool.submit(torznab_items, ix, p, errors) for ix, p in queries]
-        for f in futures:
+        futures = []
+        for indexer in INDEXERS:
+            caps = caps_by_ix.get(indexer, {"tv_available": True, "supports_ep": True})
+            if media_type == "series" and season is not None:
+                if not caps.get("tv_available", True):
+                    continue
+                if not caps.get("supports_ep", True):
+                    futures.append(_pool.submit(_search_pack_indexer, indexer, titles, media_type, year, errors))
+                else:
+                    for t in titles:
+                        futures.append(_pool.submit(
+                            torznab_items,
+                            indexer,
+                            {"t": "tvsearch", "q": t, "season": season, "ep": episode, "limit": 500},
+                            errors,
+                            (indexer, "tv_ep", t.lower(), season, episode),
+                        ))
+            else:
+                for t in titles:
+                    q_year = f"{t} {year}".strip()
+                    futures.append(_pool.submit(
+                        torznab_items,
+                        indexer,
+                        {"t": "search", "q": q_year, "limit": 500},
+                        errors,
+                        (indexer, "movie", q_year.lower()),
+                    ))
+                    futures.append(_pool.submit(
+                        torznab_items,
+                        indexer,
+                        {"t": "search", "q": t, "limit": 500},
+                        errors,
+                        (indexer, "movie", t.lower()),
+                    ))
+
+        done, pending = concurrent.futures.wait(futures, timeout=TORZNAB_TIMEOUT + 0.5)
+        for _ in pending:
+            errors.append("timeout")
+
+        for f in done:
             try:
-                res = f.result(timeout=TORZNAB_TIMEOUT + 1)
-            except Exception:
-                errors.append("timeout")
+                res = f.result()
+            except Exception as e:
+                log(f"torznab future exception: {e}")
+                errors.append("error")
                 res = []
             for it in res:
                 if it["link"] in seen or (not supported_host(it["link"]) and not is_resolver(it["link"])):
