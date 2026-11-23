@@ -484,6 +484,7 @@ def _is_permanent_resolve_error(msg):
         "torbox-state:",
         "no-video-in-archive",
         "unsupported",
+        "extraction failed",
     ))
 
 
@@ -518,6 +519,39 @@ def prefetch(link):
     if is_failed(link):
         return
     start_resolve(link)
+
+
+def extract_dir(web_id):
+    return os.path.join(DATA_DIR, "extracted", str(web_id))
+
+
+def _list_extracted_videos(out_dir):
+    videos = []
+    if not os.path.exists(out_dir):
+        return videos
+    for root, _, files in os.walk(out_dir):
+        for fn in files:
+            if ext_of(fn) in PLAYABLE:
+                videos.append(os.path.relpath(os.path.join(root, fn), out_dir))
+    videos.sort()
+    return videos
+
+
+def _is_secondary_volume(name: str) -> bool:
+    if not name:
+        return False
+    # .part02.rar, .part2.rar, .part2, etc. (where part number >= 2)
+    m = re.search(r"(?i)\.part0*(\d+)(?:\.rar)?$", name.strip())
+    if m and int(m.group(1)) > 1:
+        return True
+    # .r00, .r01, etc.
+    if re.search(r"(?i)\.r\d{2}$", name.strip()):
+        return True
+    # .002, .003, etc. (where number >= 2)
+    m = re.search(r"(?i)\.0*(\d+)$", name.strip())
+    if m and int(m.group(1)) > 1:
+        return True
+    return False
 
 
 _EPISODE_MARKER_RE = re.compile(
@@ -567,6 +601,8 @@ def item_matches_request(it, media_type, titles, year):
 
     raw_title = (it.get("title") or "").strip()
     fl_name = _item_fl_name(it)
+    if _is_secondary_volume(fl_name) or _is_secondary_volume(raw_title):
+        return False
     if media_type == "movie":
         if _EPISODE_MARKER_RE.search(raw_title) or _EPISODE_MARKER_RE.search(fl_name):
             return False
@@ -697,6 +733,13 @@ def item_ready_state(it):
     real, entry = dest_entry(it)
     web_id = entry.get("web_id")
     files = entry.get("files") or ([entry["file"]] if entry.get("file") else [])
+    if web_id and not files:
+        disk_files = _list_extracted_videos(extract_dir(web_id))
+        if disk_files:
+            files = disk_files
+            with _lock:
+                _links[real] = dict(entry, files=files)
+                save_links()
     if web_id and files:
         p = os.path.join(extract_dir(web_id), files[0])
         if os.path.exists(p):
@@ -988,14 +1031,15 @@ def requestdl_url(web_id, file_id=None, zip_link=False):
     )
 
 
-def extract_dir(web_id):
-    return os.path.join(DATA_DIR, "extracted", str(web_id))
-
-
 def download_and_extract(web_id, file_id, file_name=None):
     """Download the archive from TorBox CDN and extract the largest video."""
     out_dir = extract_dir(web_id)
     os.makedirs(out_dir, exist_ok=True)
+    existing = _list_extracted_videos(out_dir)
+    if existing:
+        log(f"extraction fast-path: {len(existing)} video(s) already extracted in {out_dir}")
+        return existing
+
     cdn = requestdl_url(web_id, file_id=file_id)
     real = http_get_noredirect(cdn, timeout=20) or cdn
     archive_path = os.path.join(
@@ -1007,6 +1051,7 @@ def download_and_extract(web_id, file_id, file_name=None):
             subprocess.run(
                 [aria2, "-x", "8", "-s", "8", "-k", "1M", "--file-allocation=none",
                  "--allow-overwrite=true", "--auto-file-renaming=false", "--quiet=true",
+                 "--connect-timeout=15", "--timeout=30", "--max-tries=3", "--retry-wait=2",
                  "-U", UA, "-d", out_dir, "-o", os.path.basename(archive_path), real],
                 check=True, timeout=900,
             )
@@ -1031,20 +1076,21 @@ def download_and_extract(web_id, file_id, file_name=None):
                 r = subprocess.run(cmd, timeout=600, capture_output=True)
                 if r.returncode == 0:
                     break
+                # Multi-part archives: unrar returns 1 (warning) or 3 (archive broken/CRC/next volume missing),
+                # but valid playable files may have already been extracted from this part.
+                if r.returncode in (1, 2, 3) and _list_extracted_videos(out_dir):
+                    log(f"archive extractor exited {r.returncode} (multi-part volume), but found extracted playable videos")
+                    break
             else:
                 raise RuntimeError("extraction failed (encrypted archive, no working password)")
     finally:
-        if os.path.exists(archive_path):
-            try:
-                os.remove(archive_path)
-            except Exception:
-                pass
-    videos = []
-    for root, _, files in os.walk(out_dir):
-        for fn in files:
-            if ext_of(fn) in PLAYABLE:
-                videos.append(os.path.relpath(os.path.join(root, fn), out_dir))
-    return videos
+        for p in (archive_path, archive_path + ".aria2"):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+    return _list_extracted_videos(out_dir)
 
 
 def ensure_webdl(link):
@@ -1123,6 +1169,13 @@ def do_resolve(link, ctx=None):
     # already extracted?
     web_id = entry.get("web_id")
     files = entry.get("files") or ([entry["file"]] if entry.get("file") else [])
+    if web_id and not files:
+        disk_files = _list_extracted_videos(extract_dir(web_id))
+        if disk_files:
+            files = disk_files
+            with _lock:
+                _links[link] = dict(entry, files=files)
+                save_links()
     if web_id and files:
         p = os.path.join(extract_dir(web_id), files[0])
         if os.path.exists(p):
