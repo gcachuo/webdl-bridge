@@ -808,10 +808,12 @@ def clean_stream_title(raw_title):
 
 
 def _search_pack_indexer(indexer, titles, media_type, year, errors):
-    """Sequentially query titles for a pack indexer that lacks per-episode search, stopping on match."""
+    """Sequentially query titles for a slow/pack indexer, stopping on first match."""
+    t_mode = "tvsearch" if media_type == "series" else "search"
+    cache_tag = "tv_pack" if media_type == "series" else "movie_pack"
     items = []
     for t in titles:
-        res = torznab_items(indexer, {"t": "tvsearch", "q": t, "limit": 500}, errors, cache_key=(indexer, "tv_pack", t.lower()))
+        res = torznab_items(indexer, {"t": t_mode, "q": t, "limit": 500}, errors, cache_key=(indexer, cache_tag, t.lower()))
         items.extend(res)
         if any(item_matches_request(it, media_type, titles, year) for it in res):
             break
@@ -879,22 +881,25 @@ def streams_for(media_type, req_id):
                             (indexer, "tv_ep", t.lower(), season, episode),
                         ))
             else:
-                for t in titles:
-                    q_year = f"{t} {year}".strip()
-                    futures.append(_pool.submit(
-                        torznab_items,
-                        indexer,
-                        {"t": "search", "q": q_year, "limit": 500},
-                        errors,
-                        (indexer, "movie", q_year.lower()),
-                    ))
-                    futures.append(_pool.submit(
-                        torznab_items,
-                        indexer,
-                        {"t": "search", "q": t, "limit": 500},
-                        errors,
-                        (indexer, "movie", t.lower()),
-                    ))
+                if not caps.get("supports_ep", True):
+                    futures.append(_pool.submit(_search_pack_indexer, indexer, titles, media_type, year, errors))
+                else:
+                    for t in titles:
+                        q_year = f"{t} {year}".strip()
+                        futures.append(_pool.submit(
+                            torznab_items,
+                            indexer,
+                            {"t": "search", "q": q_year, "limit": 500},
+                            errors,
+                            (indexer, "movie", q_year.lower()),
+                        ))
+                        futures.append(_pool.submit(
+                            torznab_items,
+                            indexer,
+                            {"t": "search", "q": t, "limit": 500},
+                            errors,
+                            (indexer, "movie", t.lower()),
+                        ))
 
         done, pending = concurrent.futures.wait(futures, timeout=TORZNAB_TIMEOUT + 0.5)
         for _ in pending:
