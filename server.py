@@ -1155,29 +1155,41 @@ def download_and_extract(web_id, file_id, file_name=None):
     real = http_get_noredirect(cdn, timeout=20) or cdn
     archive_path = os.path.join(
         out_dir, f"src-{os.getpid()}-{int(time.time()*1000)}" + (ext_of(file_name or "") or ".rar"))
-    log(f"downloading archive web_id={web_id}")
+    log(f"downloading archive web_id={web_id} file={file_name or os.path.basename(archive_path)}")
+    t_dl = time.time()
     try:
         aria2 = shutil.which("aria2c")
         if aria2:
-            subprocess.run(
+            r_dl = subprocess.run(
                 [aria2, "-x", "8", "-s", "8", "-k", "1M", "--file-allocation=none",
                  "--allow-overwrite=true", "--auto-file-renaming=false", "--quiet=true",
                  "--connect-timeout=15", "--timeout=30", "--max-tries=3", "--retry-wait=2",
                  "-U", UA, "-d", out_dir, "-o", os.path.basename(archive_path), real],
-                check=True, timeout=900,
+                timeout=900, capture_output=True, text=True,
             )
+            if r_dl.returncode != 0:
+                err_tail = (r_dl.stderr or r_dl.stdout or "").strip()[-200:]
+                log(f"aria2c failed web_id={web_id} rc={r_dl.returncode}: {err_tail}")
+                raise subprocess.CalledProcessError(r_dl.returncode, "aria2c", r_dl.stdout, r_dl.stderr)
         else:
             req = urllib.request.Request(real, headers={"User-Agent": UA})
             with urllib.request.urlopen(req, timeout=600) as r, open(archive_path, "wb") as w:
                 shutil.copyfileobj(r, w, 1024 * 1024)
-        log(f"extracting {archive_path}")
+        dl_s = max(time.time() - t_dl, 0.01)
+        dl_sz = os.path.getsize(archive_path) if os.path.exists(archive_path) else 0
+        mbps = (dl_sz / (1024 * 1024)) / dl_s
+        log(f"downloaded archive web_id={web_id} size={fmt_size(dl_sz) or f'{dl_sz}B'} in {dl_s:.1f}s ({mbps:.1f} MB/s)")
+
+        t_ex = time.time()
+        log(f"extracting web_id={web_id} archive={os.path.basename(archive_path)} -> {out_dir}")
         try:
             subprocess.run(["bsdtar", "-xf", archive_path, "-C", out_dir], check=True, timeout=600)
-        except subprocess.CalledProcessError:
+        except subprocess.CalledProcessError as e:
             # likely encrypted (bsdtar can't do crypto): try unrar or 7z with known passwords
+            log(f"bsdtar failed web_id={web_id} rc={e.returncode}; trying {len(ARCHIVE_PASSWORDS)} password(s)")
             sevenzip = shutil.which("7zz") or shutil.which("7z")
             is_7z = archive_path.lower().endswith(".7z")
-            for pw in ARCHIVE_PASSWORDS:
+            for idx, pw in enumerate(ARCHIVE_PASSWORDS, 1):
                 if is_7z and sevenzip:
                     cmd = [sevenzip, "x", "-y", f"-p{pw}", f"-o{out_dir}", archive_path]
                 elif is_7z:
@@ -1186,14 +1198,19 @@ def download_and_extract(web_id, file_id, file_name=None):
                     cmd = ["unrar", "x", "-o+", f"-p{pw}", archive_path, out_dir + "/"]
                 r = subprocess.run(cmd, timeout=600, capture_output=True)
                 if r.returncode == 0:
+                    log(f"archive extracted web_id={web_id} with password #{idx}")
                     break
                 # Multi-part archives: unrar returns 1 (warning) or 3 (archive broken/CRC/next volume missing),
                 # but valid playable files may have already been extracted from this part.
                 if r.returncode in (1, 2, 3) and _list_extracted_videos(out_dir):
-                    log(f"archive extractor exited {r.returncode} (multi-part volume), but found extracted playable videos")
+                    log(f"archive extractor exited {r.returncode} (multi-part volume) web_id={web_id}, found extracted playable videos")
                     break
             else:
+                log(f"extraction failed web_id={web_id}: no working password")
                 raise RuntimeError("extraction failed (encrypted archive, no working password)")
+        videos = _list_extracted_videos(out_dir)
+        log(f"extracted web_id={web_id} in {time.time() - t_ex:.1f}s: {len(videos)} video(s) {videos[:5]}")
+        return videos
     finally:
         for p in (archive_path, archive_path + ".aria2"):
             if os.path.exists(p):
@@ -1201,7 +1218,6 @@ def download_and_extract(web_id, file_id, file_name=None):
                     os.remove(p)
                 except Exception:
                     pass
-    return _list_extracted_videos(out_dir)
 
 
 def ensure_webdl(link):
@@ -1220,6 +1236,7 @@ def ensure_webdl(link):
     web_id = (res.get("data") or {}).get("webdownload_id")
     if not web_id:
         raise RuntimeError(res.get("detail") or res.get("error") or "rejected")
+    log(f"created webdl id={web_id} for {link[:80]}")
     with _lock:
         _links[link] = {"web_id": web_id}
         save_links()
@@ -1296,11 +1313,13 @@ def do_resolve(link, ctx=None):
     t0 = time.time()
     deadline = t0 + BG_RESOLVE_TIMEOUT
     last_state = None
+    last_log_ts = 0.0
     while True:
         if item is None:
             item = torbox_mylist(web_id)
         if item and webdl_ready(item):
             video, archive = classify_files(item)
+            log(f"webdl {web_id} ready in {time.time() - t0:.1f}s (video={bool(video)} archive={bool(archive)})")
             if video:
                 with _lock:
                     _links[link] = {"web_id": web_id, "direct": True}
@@ -1326,10 +1345,14 @@ def do_resolve(link, ctx=None):
                 return None, "unsupported"
         if item:
             st = str(item.get("download_state") or item.get("status") or "")
-            if st != last_state:
+            now = time.time()
+            if st != last_state or (now - last_log_ts >= 30):
                 pct = item.get("progress")
-                log(f"webdl {web_id} state={st} progress={pct}")
+                pct_str = f"{pct * 100:.1f}%" if isinstance(pct, (int, float)) and pct <= 1 else str(pct)
+                sz = fmt_size(item.get("size") or 0)
+                log(f"webdl {web_id} state={st} progress={pct_str}" + (f" size={sz}" if sz else "") + f" elapsed={now - t0:.0f}s")
                 last_state = st
+                last_log_ts = now
             if any(x in st.lower() for x in ("failed", "error", "deleted", "expired")):
                 return None, f"torbox-state:{st}"
         if time.time() > deadline:
