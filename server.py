@@ -46,6 +46,11 @@ STATE_FILE = os.path.join(DATA_DIR, "links.json")
 TORZNAB_TIMEOUT = int(os.environ.get("TORZNAB_TIMEOUT", "10"))
 STREAM_TTL = int(os.environ.get("STREAM_TTL", "900"))
 PREFETCH = os.environ.get("PREFETCH", "false").lower() == "true"
+PREFETCH_NEXT = os.environ.get("PREFETCH_NEXT", "true").lower() == "true"
+AIOSTREAMS_URL = os.environ.get("AIOSTREAMS_URL", "").rstrip("/")
+JELLYFIN_URL = os.environ.get("JELLYFIN_URL", "").rstrip("/")
+JELLYFIN_API_KEY = os.environ.get("JELLYFIN_API_KEY", "").strip()
+JELLYFIN_POLL_INTERVAL = int(os.environ.get("JELLYFIN_POLL_INTERVAL", "30"))
 UA = "webdl-bridge/1.0"
 
 PLAYABLE = (".mkv", ".mp4", ".avi", ".m4v", ".ts", ".mov", ".wmv", ".webm")
@@ -70,9 +75,11 @@ _meta_cache = {}     # (media_type, ext_id) -> (ts, meta)
 _caps_cache = {}     # indexer -> (ts, {"tv_available": bool, "supports_ep": bool})
 _torznab_cache = {}  # cache_key -> (ts, items)
 _season_meta_cache = {}  # (tmdb_id, season) -> (ts, episodes)
+_prefetched_next = {}  # next_id -> ts
 _lock = threading.Lock()
 _pool = concurrent.futures.ThreadPoolExecutor(max_workers=16)
 _bg_pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+_prefetch_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
 
 
 def log(msg):
@@ -519,6 +526,105 @@ def prefetch(link):
     if is_failed(link):
         return
     start_resolve(link)
+
+
+def resolve_next_episode_id(req_id):
+    """Resolve the next episode id (S:E+1 or S+1:1 at season end) from req_id."""
+    clean_id = (req_id or "").split("~", 1)[0].strip()
+    m = re.match(r"^(tt\d+|tmdb:\d+):(\d+):(\d+)$", clean_id)
+    if not m:
+        return None
+    ext_id, season, episode = m.group(1), int(m.group(2)), int(m.group(3))
+
+    meta = cinemeta_meta("series", ext_id)
+    tmdb_id = meta.get("tmdb_id") if meta else None
+    if tmdb_id:
+        eps = tmdb_season_episodes(tmdb_id, season)
+        if eps:
+            ep_nums = [e["episode_number"] for e in eps if e.get("episode_number")]
+            if ep_nums:
+                max_ep = max(ep_nums)
+                if episode > max_ep:
+                    return None
+                if episode == max_ep:
+                    next_eps = tmdb_season_episodes(tmdb_id, season + 1)
+                    if any(e.get("episode_number") == 1 for e in next_eps):
+                        return f"{ext_id}:{season + 1}:1"
+                    return None
+
+    return f"{ext_id}:{season}:{episode + 1}"
+
+
+def _extract_bridge_link(stream_url):
+    """Return hoster/resolver link if stream_url belongs to webdl-bridge, else None."""
+    m = re.search(r"/r/([A-Za-z0-9_-]+)(?:\?.*)?$", stream_url or "")
+    if not m:
+        return None
+    try:
+        cand = b64d(m.group(1)).split("|", 1)[0]
+    except Exception:
+        return None
+    if cand.startswith(("http://", "https://")) and (supported_host(cand) or is_resolver(cand)):
+        return cand
+    return None
+
+
+def _fetch_ranked_next_streams(next_id):
+    """Fetch ranked candidate streams from AIOStreams (if configured) or local streams_for."""
+    if AIOSTREAMS_URL:
+        try:
+            url = f"{AIOSTREAMS_URL}/stream/series/{urllib.parse.quote(next_id, safe=':')}.json"
+            body = http_get(url, timeout=max(TORZNAB_TIMEOUT + 25, 35))
+            return json.loads(body).get("streams") or []
+        except Exception as e:
+            log(f"prefetch-next aiostreams error for {next_id}: {e}")
+    return streams_for("series", next_id)
+
+
+def prefetch_next_episode(req_id):
+    """When an episode plays validly, warm the first valid webdl-bridge stream for the next episode
+    only if no external addon ranks ahead of it."""
+    if not PREFETCH_NEXT:
+        return
+    next_id = resolve_next_episode_id(req_id)
+    if not next_id:
+        return
+    now = time.time()
+    with _lock:
+        ts = _prefetched_next.get(next_id)
+        if ts and now - ts < max(STREAM_TTL, 1800):
+            return
+        _prefetched_next[next_id] = now
+        if len(_prefetched_next) > 2000:
+            _prefetched_next.clear()
+
+    def run():
+        try:
+            streams = _fetch_ranked_next_streams(next_id)
+            for idx, st in enumerate(streams):
+                cand_link = _extract_bridge_link(st.get("url", ""))
+                if cand_link is None:
+                    log(f"prefetch-next {next_id}: stream[{idx}] is external addon, skipping")
+                    return
+                tier, is_cached = item_ready_state({"link": cand_link})
+                if tier == 0 or is_cached:
+                    log(f"prefetch-next {next_id}: stream[{idx}] already cached, skipping")
+                    return
+                if tier == 3 or is_failed(cand_link):
+                    continue
+                log(f"prefetch-next {next_id}: warming stream[{idx}] {cand_link[:80]}")
+                ev = start_resolve(cand_link)
+                if not ev.wait(timeout=BG_RESOLVE_TIMEOUT):
+                    return
+                res = getattr(ev, "result", None)
+                if res and res[0] in ("redirect", "file", "files"):
+                    log(f"prefetch-next {next_id}: ready ({res[0]})")
+                    return
+                log(f"prefetch-next {next_id}: stream[{idx}] failed ({res[1] if res else 'error'}), trying next")
+        except Exception as e:
+            log(f"prefetch-next error for {next_id}: {e}")
+
+    _prefetch_pool.submit(run)
 
 
 def extract_dir(web_id):
@@ -972,7 +1078,7 @@ def streams_for(media_type, req_id):
             {
                 "name": f"{badge}WebDL {it.get('indexer','')}".strip(),
                 "title": f"{clean_title}\n{meta_line}",
-                "url": f"{PUBLIC_BASE}/r/{b64e(it['link'] + '|' + ep_ctx)}",
+                "url": f"{PUBLIC_BASE}/r/{b64e(it['link'] + '|' + ep_ctx + '|' + req_id)}",
                 "behaviorHints": {
                     "service": "torbox",
                     "cached": is_cached,
@@ -1354,14 +1460,19 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/r/([A-Za-z0-9_-]+)$", path)
         if m:
             try:
-                link, _, ctx = b64d(m.group(1)).partition("|")
+                parts = b64d(m.group(1)).split("|", 2)
+                link = parts[0]
+                ctx = parts[1] if len(parts) > 1 else ""
+                req_id = parts[2] if len(parts) > 2 else ctx
             except Exception:
                 return self._send(400, b"bad link", "text/plain")
             log(f"resolve {link[:80]}")
             (kind, target) = resolve_async(link, ctx or None) or (None, "error")
             if kind == "redirect":
+                prefetch_next_episode(req_id)
                 return self._send(302, b"", "text/plain", {"Location": target})
             if kind == "file":
+                prefetch_next_episode(req_id)
                 web_id, fn, fpath, size = target
                 return self._serve_file(web_id, fpath, fn, size)
             if isinstance(target, str) and target.startswith("downloading:"):
@@ -1463,8 +1574,39 @@ def janitor():
             log(f"janitor error: {e}")
 
 
+def jellyfin_playback_watcher():
+    """Poll Jellyfin active sessions to prefetch next episodes even when current ep uses another addon."""
+    while True:
+        time.sleep(JELLYFIN_POLL_INTERVAL)
+        try:
+            body = http_get(
+                f"{JELLYFIN_URL}/Sessions?activeWithinSeconds=120",
+                timeout=5,
+                headers={"X-Emby-Token": JELLYFIN_API_KEY},
+            )
+            sessions = json.loads(body)
+            for s in sessions:
+                np = s.get("NowPlayingItem") or {}
+                ps = s.get("PlayState") or {}
+                if np.get("Type") != "Episode" or ps.get("IsPaused"):
+                    continue
+                if (ps.get("PositionTicks") or 0) < 100_000_000:
+                    continue
+                stremio_id = ((np.get("ProviderIds") or {}).get("Stremio") or "").strip()
+                if not stremio_id:
+                    item_path = np.get("Path") or ""
+                    if item_path.startswith("gelato://stub/"):
+                        stremio_id = item_path[len("gelato://stub/"):].strip()
+                if stremio_id:
+                    prefetch_next_episode(stremio_id)
+        except Exception as e:
+            log(f"jellyfin watcher error: {e}")
+
+
 if __name__ == "__main__":
     load_links()
-    log(f"webdl-bridge on :{PORT} indexers={INDEXERS} prefetch={PREFETCH}")
+    log(f"webdl-bridge on :{PORT} indexers={INDEXERS} prefetch={PREFETCH} prefetch_next={PREFETCH_NEXT}")
     threading.Thread(target=janitor, daemon=True).start()
+    if PREFETCH_NEXT and JELLYFIN_URL and JELLYFIN_API_KEY:
+        threading.Thread(target=jellyfin_playback_watcher, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
