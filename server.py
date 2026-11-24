@@ -18,6 +18,7 @@ PREFETCH=true).
 import base64
 import concurrent.futures
 import difflib
+import hashlib
 import http.cookiejar
 import json
 import os
@@ -76,6 +77,9 @@ _caps_cache = {}     # indexer -> (ts, {"tv_available": bool, "supports_ep": boo
 _torznab_cache = {}  # cache_key -> (ts, items)
 _season_meta_cache = {}  # (tmdb_id, season) -> (ts, episodes)
 _prefetched_next = {}  # next_id -> ts
+_progress = {}         # link -> {"phase": str, "pct": int | None, "ts": float}
+_ph_cache = {}         # (link, is_probe) -> (ts, bucket_key, path)
+_active_req_ids = {}   # req_id -> link (in-flight foreground download)
 _lock = threading.Lock()
 _pool = concurrent.futures.ThreadPoolExecutor(max_workers=16)
 _bg_pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
@@ -526,6 +530,87 @@ def prefetch(link):
     if is_failed(link):
         return
     start_resolve(link)
+
+
+def _set_progress(link, phase, pct=None):
+    """Store user-facing progress for link (clean phase + optional 0-100 pct)."""
+    if not link:
+        return
+    val = max(0, min(100, int(pct))) if pct is not None else None
+    with _lock:
+        _progress[link] = {"phase": phase, "pct": val, "ts": time.time()}
+        if len(_progress) > 500:
+            _progress.clear()
+
+
+def _render_placeholder(link, is_probe=False):
+    """Return path to a user-facing MP4 placeholder showing current progress (cached 10s).
+    Probe requests get 45s (<60s Gelato ShortClip); client playback gets 600s (avoids EOF/nextTrack)."""
+    fallback = os.path.join(DATA_DIR, "downloading.mp4")
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return fallback if os.path.exists(fallback) else None
+
+    cache_key = (link, bool(is_probe))
+    with _lock:
+        info = dict(_progress.get(link) or {})
+        cached = _ph_cache.get(cache_key)
+
+    phase = info.get("phase") or "Preparando tu video..."
+    pct = info.get("pct")
+    bucket = (phase, pct if pct is not None else -1)
+    now = time.time()
+    if cached and os.path.exists(cached[2]):
+        if now - cached[0] < 10 or (cached[1] == bucket and now - cached[0] < 30):
+            return cached[2]
+
+    ph_dir = "/tmp/webdl-ph"
+    os.makedirs(ph_dir, exist_ok=True)
+    h = hashlib.sha1((link or "default").encode("utf-8", "ignore")).hexdigest()[:12]
+    tag = "p" if is_probe else "c"
+    out_path = os.path.join(ph_dir, f"ph-{tag}-{h}-{int(now * 1000)}.mp4")
+
+    title_txt = f"{phase} {pct}%" if pct is not None else phase
+    title_esc = title_txt.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    sub_esc = "Sal y vuelve a reproducir en unos momentos"
+    vf = [
+        f"drawtext=expansion=none:text='{title_esc}':fontcolor=white:fontsize=42:x=(w-text_w)/2:y=300",
+        f"drawtext=expansion=none:text='{sub_esc}':fontcolor=0x9ca3af:fontsize=24:x=(w-text_w)/2:y=435",
+    ]
+    if pct is not None:
+        fill_w = max(8, int(600 * pct / 100))
+        vf.insert(1, "drawbox=x=340:y=380:w=600:h=16:color=0x374151:t=fill")
+        vf.insert(2, f"drawbox=x=340:y=380:w={fill_w}:h=16:color=0x38bdf8:t=fill")
+
+    fps, dur = ("1", "45") if is_probe else ("0.2", "600")
+    cmd = [
+        ffmpeg, "-y", "-v", "error",
+        "-f", "lavfi", "-i", f"color=c=0x111827:s=1280x720:r={fps}:d={dur}",
+        "-f", "lavfi", "-i", "anullsrc=r=24000:cl=stereo",
+        "-vf", ",".join(vf),
+        "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "24k", "-shortest", "-movflags", "+faststart",
+        out_path,
+    ]
+    try:
+        r = subprocess.run(cmd, timeout=8, capture_output=True)
+        if r.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+            with _lock:
+                _ph_cache[cache_key] = (now, bucket, out_path)
+                if len(_ph_cache) > 200:
+                    _ph_cache.clear()
+            try:
+                for fn in os.listdir(ph_dir):
+                    fp = os.path.join(ph_dir, fn)
+                    if fp != out_path and os.path.isfile(fp) and (now - os.path.getmtime(fp) > 120):
+                        os.remove(fp)
+            except Exception:
+                pass
+            return out_path
+    except Exception as e:
+        log(f"placeholder render failed: {e}")
+
+    return fallback if os.path.exists(fallback) else None
 
 
 def resolve_next_episode_id(req_id):
@@ -1142,7 +1227,7 @@ def requestdl_url(web_id, file_id=None, zip_link=False):
     )
 
 
-def download_and_extract(web_id, file_id, file_name=None):
+def download_and_extract(web_id, file_id, file_name=None, expected_size=0, progress_cb=None):
     """Download the archive from TorBox CDN and extract the largest video."""
     out_dir = extract_dir(web_id)
     os.makedirs(out_dir, exist_ok=True)
@@ -1156,21 +1241,36 @@ def download_and_extract(web_id, file_id, file_name=None):
     archive_path = os.path.join(
         out_dir, f"src-{os.getpid()}-{int(time.time()*1000)}" + (ext_of(file_name or "") or ".rar"))
     log(f"downloading archive web_id={web_id} file={file_name or os.path.basename(archive_path)}")
+    if progress_cb:
+        progress_cb("Descargando...", 0)
     t_dl = time.time()
     try:
         aria2 = shutil.which("aria2c")
         if aria2:
-            r_dl = subprocess.run(
+            proc = subprocess.Popen(
                 [aria2, "-x", "8", "-s", "8", "-k", "1M", "--file-allocation=none",
                  "--allow-overwrite=true", "--auto-file-renaming=false", "--quiet=true",
                  "--connect-timeout=15", "--timeout=30", "--max-tries=3", "--retry-wait=2",
                  "-U", UA, "-d", out_dir, "-o", os.path.basename(archive_path), real],
-                timeout=900, capture_output=True, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
-            if r_dl.returncode != 0:
-                err_tail = (r_dl.stderr or r_dl.stdout or "").strip()[-200:]
-                log(f"aria2c failed web_id={web_id} rc={r_dl.returncode}: {err_tail}")
-                raise subprocess.CalledProcessError(r_dl.returncode, "aria2c", r_dl.stdout, r_dl.stderr)
+            dl_deadline = t_dl + 900
+            while proc.poll() is None:
+                if time.time() > dl_deadline:
+                    proc.kill()
+                    raise subprocess.TimeoutExpired("aria2c", 900)
+                if progress_cb and expected_size > 0 and os.path.exists(archive_path):
+                    try:
+                        pct = int(os.path.getsize(archive_path) * 100 / expected_size)
+                        progress_cb("Descargando...", min(99, pct))
+                    except Exception:
+                        pass
+                time.sleep(0.5)
+            out_s, err_s = proc.communicate()
+            if proc.returncode != 0:
+                err_tail = (err_s or out_s or "").strip()[-200:]
+                log(f"aria2c failed web_id={web_id} rc={proc.returncode}: {err_tail}")
+                raise subprocess.CalledProcessError(proc.returncode, "aria2c", out_s, err_s)
         else:
             req = urllib.request.Request(real, headers={"User-Agent": UA})
             with urllib.request.urlopen(req, timeout=600) as r, open(archive_path, "wb") as w:
@@ -1181,6 +1281,8 @@ def download_and_extract(web_id, file_id, file_name=None):
         log(f"downloaded archive web_id={web_id} size={fmt_size(dl_sz) or f'{dl_sz}B'} in {dl_s:.1f}s ({mbps:.1f} MB/s)")
 
         t_ex = time.time()
+        if progress_cb:
+            progress_cb("Procesando video...", None)
         log(f"extracting web_id={web_id} archive={os.path.basename(archive_path)} -> {out_dir}")
         try:
             subprocess.run(["bsdtar", "-xf", archive_path, "-C", out_dir], check=True, timeout=600)
@@ -1279,6 +1381,8 @@ def pick_episode(files, ctx):
 
 def do_resolve(link, ctx=None):
     """Blocking resolve. Returns (kind, target): kind 'redirect'|'files'."""
+    orig_link = link
+    _set_progress(orig_link, "Preparando tu video...")
     with _lock:
         entry = _links.get(link) or {}
     # Resolve link gates (/go/ countdown pages) to the real hoster URL first;
@@ -1334,7 +1438,13 @@ def do_resolve(link, ctx=None):
                         prev = (_links.get(link) or {}).get("files")
                     if prev:
                         return "files", (web_id, prev)
-                    videos = download_and_extract(web_id, archive.get("id"), archive.get("name") or archive.get("short_name"))
+                    videos = download_and_extract(
+                        web_id,
+                        archive.get("id"),
+                        archive.get("name") or archive.get("short_name"),
+                        expected_size=archive.get("size") or item.get("size") or 0,
+                        progress_cb=lambda ph, pc: _set_progress(orig_link, ph, pc),
+                    )
                     if not videos:
                         return None, "no-video-in-archive"
                     with _lock:
@@ -1346,8 +1456,10 @@ def do_resolve(link, ctx=None):
         if item:
             st = str(item.get("download_state") or item.get("status") or "")
             now = time.time()
+            pct = item.get("progress")
+            pct_val = int(pct * 100) if isinstance(pct, (int, float)) and pct <= 1 else (int(pct) if isinstance(pct, (int, float)) else None)
+            _set_progress(orig_link, "Descargando...", pct_val)
             if st != last_state or (now - last_log_ts >= 30):
-                pct = item.get("progress")
                 pct_str = f"{pct * 100:.1f}%" if isinstance(pct, (int, float)) and pct <= 1 else str(pct)
                 sz = fmt_size(item.get("size") or 0)
                 log(f"webdl {web_id} state={st} progress={pct_str}" + (f" size={sz}" if sz else "") + f" elapsed={now - t0:.0f}s")
@@ -1410,6 +1522,9 @@ def start_resolve(link):
                 ev.set()
                 with _lock:
                     _jobs.pop(link, None)
+                    _progress.pop(link, None)
+                    for k in [k for k, v in _active_req_ids.items() if v == link]:
+                        _active_req_ids.pop(k, None)
         _bg_pool.submit(run)
     return ev
 
@@ -1492,15 +1607,26 @@ class Handler(BaseHTTPRequestHandler):
             log(f"resolve {link[:80]}")
             (kind, target) = resolve_async(link, ctx or None) or (None, "error")
             if kind == "redirect":
+                with _lock:
+                    _active_req_ids.pop(req_id, None)
                 prefetch_next_episode(req_id)
                 return self._send(302, b"", "text/plain", {"Location": target})
             if kind == "file":
+                with _lock:
+                    _active_req_ids.pop(req_id, None)
                 prefetch_next_episode(req_id)
                 web_id, fn, fpath, size = target
                 return self._serve_file(web_id, fpath, fn, size)
             if isinstance(target, str) and target.startswith("downloading:"):
-                ph = os.path.join(DATA_DIR, "downloading.mp4")
-                if os.path.exists(ph):
+                if req_id:
+                    with _lock:
+                        _active_req_ids[req_id] = link
+                        if len(_active_req_ids) > 500:
+                            _active_req_ids.clear()
+                ua = self.headers.get("User-Agent") or ""
+                is_probe = ("Lavf/" in ua) or ("ffprobe" in ua.lower())
+                ph = _render_placeholder(link, is_probe=is_probe)
+                if ph and os.path.exists(ph):
                     return self._serve_file(0, ph, "downloading.mp4", os.path.getsize(ph))
                 st = target.split(":", 1)[1]
                 return self._send(503, f"webdl still downloading on TorBox ({st}) — retry in ~1min".encode(),
@@ -1550,6 +1676,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(length))
         if code == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        if web_id == 0:
+            self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Disposition", f'inline; filename="{fn}"')
         self.end_headers()
         with open(fpath, "rb") as f:
@@ -1615,13 +1743,19 @@ def jellyfin_playback_watcher():
                     continue
                 if (ps.get("PositionTicks") or 0) < 100_000_000:
                     continue
+                rt = np.get("RunTimeTicks") or 0
+                if 0 < rt < 600_000_000:
+                    continue
                 stremio_id = ((np.get("ProviderIds") or {}).get("Stremio") or "").strip()
                 if not stremio_id:
                     item_path = np.get("Path") or ""
                     if item_path.startswith("gelato://stub/"):
                         stremio_id = item_path[len("gelato://stub/"):].strip()
                 if stremio_id:
-                    prefetch_next_episode(stremio_id)
+                    with _lock:
+                        in_dl = stremio_id in _active_req_ids
+                    if not in_dl:
+                        prefetch_next_episode(stremio_id)
         except Exception as e:
             log(f"jellyfin watcher error: {e}")
 
