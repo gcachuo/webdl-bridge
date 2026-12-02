@@ -43,12 +43,16 @@ RESOLVE_TIMEOUT = int(os.environ.get("RESOLVE_TIMEOUT", "300"))
 RESOLVE_FAILFAST = int(os.environ.get("RESOLVE_FAILFAST", "5"))
 BG_RESOLVE_TIMEOUT = int(os.environ.get("BG_RESOLVE_TIMEOUT", str(max(RESOLVE_TIMEOUT, 900))))
 DATA_DIR = os.environ.get("DATA_DIR", "/app/data")
+SCRATCH_DIR = os.environ.get("SCRATCH_DIR", "").strip()
+SCRATCH_MAX_BYTES = int(float(os.environ.get("SCRATCH_MAX_GB", "25")) * (1024 ** 3))
+SCRATCH_MIN_FREE_BYTES = int(float(os.environ.get("SCRATCH_MIN_FREE_GB", "50")) * (1024 ** 3))
 STATE_FILE = os.path.join(DATA_DIR, "links.json")
 TORZNAB_TIMEOUT = int(os.environ.get("TORZNAB_TIMEOUT", "10"))
 STREAM_TTL = int(os.environ.get("STREAM_TTL", "900"))
 PREFETCH = os.environ.get("PREFETCH", "false").lower() == "true"
 PREFETCH_NEXT = os.environ.get("PREFETCH_NEXT", "true").lower() == "true"
 AIOSTREAMS_URL = os.environ.get("AIOSTREAMS_URL", "").rstrip("/")
+META_UPSTREAM = os.environ.get("META_UPSTREAM", "http://localhost:4000").rstrip("/")
 JELLYFIN_URL = os.environ.get("JELLYFIN_URL", "").rstrip("/")
 JELLYFIN_API_KEY = os.environ.get("JELLYFIN_API_KEY", "").strip()
 JELLYFIN_POLL_INTERVAL = int(os.environ.get("JELLYFIN_POLL_INTERVAL", "30"))
@@ -234,7 +238,7 @@ def cinemeta_meta(media_type, ext_id):
 
 
 def tmdb_season_episodes(tmdb_id, season):
-    """Fetch and cache TMDB episode metadata (number + runtime) for a season."""
+    """Fetch and cache TMDB episode metadata (number, runtime, localized name) for a season."""
     api = os.environ.get("TMDB_API", "")
     if not (api and tmdb_id and season is not None):
         return []
@@ -245,11 +249,15 @@ def tmdb_season_episodes(tmdb_id, season):
             return hit[1]
     try:
         data = json.loads(http_get(
-            f"https://api.themoviedb.org/3/tv/{tmdb_id}/season/{season}?api_key={api}",
+            f"https://api.themoviedb.org/3/tv/{tmdb_id}/season/{season}?api_key={api}&language=es-MX",
             timeout=5,
         ))
         eps = [
-            {"episode_number": e.get("episode_number"), "runtime": e.get("runtime")}
+            {
+                "episode_number": e.get("episode_number"),
+                "runtime": e.get("runtime"),
+                "name": e.get("name") or "",
+            }
             for e in (data.get("episodes") or [])
             if e.get("episode_number")
         ]
@@ -263,8 +271,77 @@ def tmdb_season_episodes(tmdb_id, season):
     return eps
 
 
+_GENERIC_EP_NAME_RE = re.compile(r"^(?:episodio|episode|cap[ií]tulo)\s+\d+$", re.I)
+
+
+def _precombined_season_cutoff(ordered):
+    """If ordered episodes pack combined 'A / B' titles into 1..K followed by a trailing
+    block of untranslated 'Episodio N' placeholders (K+1..N), return K; else None."""
+    raw_total = len(ordered)
+    if raw_total < 6:
+        return None
+    non_gen = [
+        i for i, e in enumerate(ordered)
+        if (e.get("name") or "").strip() and not _GENERIC_EP_NAME_RE.match((e.get("name") or "").strip())
+    ]
+    if not non_gen:
+        return None
+    k = non_gen[-1] + 1
+    head, tail = ordered[:k], ordered[k:]
+    if (
+        len(tail) >= max(3, int(raw_total * 0.35))
+        and k <= int(raw_total * 0.70)
+        and sum(1 for e in head if "/" in (e.get("name") or "")) >= len(head) * 0.5
+    ):
+        return k
+    return None
+
+
+def sanitize_series_meta_bytes(raw_bytes):
+    """Prune trailing phantom 'Episodio N' placeholders from seasons whose localized
+    metadata already packs combined 'A / B' broadcast episodes into 1..K."""
+    try:
+        doc = json.loads(raw_bytes)
+    except Exception:
+        return raw_bytes
+    meta = doc.get("meta") if isinstance(doc, dict) else None
+    videos = meta.get("videos") if isinstance(meta, dict) else None
+    if not isinstance(videos, list) or not videos:
+        return raw_bytes
+
+    by_season = {}
+    for idx, v in enumerate(videos):
+        s = v.get("season") if isinstance(v, dict) else None
+        if isinstance(s, int) and s > 0:
+            by_season.setdefault(s, []).append((idx, v))
+
+    drop_indices = set()
+    changes = []
+    for s, pairs in sorted(by_season.items()):
+        ordered_pairs = sorted(
+            pairs,
+            key=lambda iv: iv[1].get("episode") or iv[1].get("number") or 0,
+        )
+        ordered_vids = [iv[1] for iv in ordered_pairs]
+        k = _precombined_season_cutoff(ordered_vids)
+        if k is not None:
+            for orig_idx, _ in ordered_pairs[k:]:
+                drop_indices.add(orig_idx)
+            changes.append(f"S{s} {len(ordered_vids)}->{k}")
+
+    if not drop_indices:
+        return raw_bytes
+
+    meta["videos"] = [v for idx, v in enumerate(videos) if idx not in drop_indices]
+    log(f"sanitized meta {meta.get('id') or meta.get('name')}: {', '.join(changes)}")
+    return json.dumps(doc, ensure_ascii=False).encode("utf-8")
+
+
 def build_paired_episode_map(episodes):
     """Map short-segment episode numbers (<=15m) into combined ~22m broadcast episodes.
+    Detects seasons where localized metadata already packs combined 'A / B' titles into
+    1..K with untranslated 'Episodio N' placeholders in K+1..N, preserving 1:1 numbering
+    for 1..K while still mapping >K segment requests into 1..K.
     Returns (ep_map, paired_total, raw_total); ep_map is empty if season is not short-segment."""
     if not episodes:
         return {}, 0, 0
@@ -272,13 +349,17 @@ def build_paired_episode_map(episodes):
     short_count = sum(1 for r in runtimes if 0 < r <= 15)
     if short_count < len(episodes) * 0.6:
         return {}, 0, len(episodes)
+    ordered = sorted(
+        [e for e in episodes if e.get("episode_number")],
+        key=lambda x: x["episode_number"],
+    )
+    if not ordered:
+        return {}, 0, len(episodes)
     ep_map = {}
     cur_ep = 0
     acc = 0
-    for e in sorted(episodes, key=lambda x: x.get("episode_number", 0)):
-        num = e.get("episode_number")
-        if not num:
-            continue
+    for e in ordered:
+        num = e["episode_number"]
         rt = e.get("runtime") or 11
         if acc == 0 or acc + rt > 26:
             cur_ep += 1
@@ -286,7 +367,19 @@ def build_paired_episode_map(episodes):
         else:
             acc += rt
         ep_map[num] = cur_ep
-    return ep_map, cur_ep, len(episodes)
+
+    paired_total, raw_total = cur_ep, len(ordered)
+    k = _precombined_season_cutoff(ordered) if 0 < paired_total < raw_total else None
+    if k is not None:
+        head, tail = ordered[:k], ordered[k:]
+        paired_total = head[-1]["episode_number"]
+        for e in head:
+            n = e["episode_number"]
+            ep_map[n] = n
+        for e in tail:
+            n = e["episode_number"]
+            ep_map[n] = min(paired_total, ep_map.get(n, paired_total))
+    return ep_map, paired_total, raw_total
 
 
 def indexer_caps(indexer):
@@ -582,18 +675,18 @@ def _render_placeholder(link, is_probe=False):
         vf.insert(1, "drawbox=x=340:y=380:w=600:h=16:color=0x374151:t=fill")
         vf.insert(2, f"drawbox=x=340:y=380:w={fill_w}:h=16:color=0x38bdf8:t=fill")
 
-    fps, dur = ("1", "45") if is_probe else ("0.2", "600")
+    fps, dur = ("0.2", "45") if is_probe else ("0.2", "600")
     cmd = [
         ffmpeg, "-y", "-v", "error",
         "-f", "lavfi", "-i", f"color=c=0x111827:s=1280x720:r={fps}:d={dur}",
-        "-f", "lavfi", "-i", "anullsrc=r=24000:cl=stereo",
+        "-f", "lavfi", "-i", f"anullsrc=r=24000:cl=stereo:d={dur}",
         "-vf", ",".join(vf),
         "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "24k", "-shortest", "-movflags", "+faststart",
         out_path,
     ]
     try:
-        r = subprocess.run(cmd, timeout=8, capture_output=True)
+        r = subprocess.run(cmd, timeout=12, capture_output=True)
         if r.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
             with _lock:
                 _ph_cache[cache_key] = (now, bucket, out_path)
@@ -626,9 +719,10 @@ def resolve_next_episode_id(req_id):
     if tmdb_id:
         eps = tmdb_season_episodes(tmdb_id, season)
         if eps:
-            ep_nums = [e["episode_number"] for e in eps if e.get("episode_number")]
-            if ep_nums:
-                max_ep = max(ep_nums)
+            ordered = sorted([e for e in eps if e.get("episode_number")], key=lambda x: x["episode_number"])
+            if ordered:
+                k = _precombined_season_cutoff(ordered)
+                max_ep = ordered[k - 1]["episode_number"] if k is not None else ordered[-1]["episode_number"]
                 if episode > max_ep:
                     return None
                 if episode == max_ep:
@@ -726,6 +820,61 @@ def _list_extracted_videos(out_dir):
                 videos.append(os.path.relpath(os.path.join(root, fn), out_dir))
     videos.sort()
     return videos
+
+
+def _cleanup_scratch(max_age_s=0):
+    if not SCRATCH_DIR or not os.path.isdir(SCRATCH_DIR):
+        return
+    now = time.time()
+    for name in os.listdir(SCRATCH_DIR):
+        if not name.startswith("wdl-"):
+            continue
+        p = os.path.join(SCRATCH_DIR, name)
+        try:
+            if os.path.isdir(p) and (max_age_s <= 0 or (now - os.path.getmtime(p)) > max_age_s):
+                shutil.rmtree(p, ignore_errors=True)
+                log(f"cleaned scratch dir {p}")
+        except Exception:
+            pass
+
+
+def _can_stage_on_scratch(expected_size):
+    if not SCRATCH_DIR or expected_size <= 0 or expected_size > SCRATCH_MAX_BYTES:
+        return False
+    try:
+        os.makedirs(SCRATCH_DIR, exist_ok=True)
+        free_b = shutil.disk_usage(SCRATCH_DIR).free
+        needed_b = int(expected_size * 2.2)
+        return (free_b - needed_b) >= SCRATCH_MIN_FREE_BYTES
+    except Exception:
+        return False
+
+
+def _stage_extracted_videos(src_dir, dst_dir):
+    """Sequentially stream extracted playable files from fast scratch to persistent storage."""
+    rels = _list_extracted_videos(src_dir)
+    buf_sz = 16 * 1024 * 1024
+    for rel in rels:
+        s_path = os.path.join(src_dir, rel)
+        d_path = os.path.join(dst_dir, rel)
+        os.makedirs(os.path.dirname(d_path), exist_ok=True)
+        part_path = d_path + ".part"
+        try:
+            with open(s_path, "rb") as rf, open(part_path, "wb") as wf:
+                shutil.copyfileobj(rf, wf, buf_sz)
+            os.replace(part_path, d_path)
+            try:
+                os.remove(s_path)
+            except Exception:
+                pass
+        except Exception:
+            if os.path.exists(part_path):
+                try:
+                    os.remove(part_path)
+                except Exception:
+                    pass
+            raise
+    return _list_extracted_videos(dst_dir)
 
 
 def _is_secondary_volume(name: str) -> bool:
@@ -1238,9 +1387,19 @@ def download_and_extract(web_id, file_id, file_name=None, expected_size=0, progr
 
     cdn = requestdl_url(web_id, file_id=file_id)
     real = http_get_noredirect(cdn, timeout=20) or cdn
+    stage_root = None
+    dl_dir = out_dir
+    extract_target = out_dir
+    aria_conns = ("1", "--disk-cache=128M")
+    if _can_stage_on_scratch(expected_size):
+        stage_root = os.path.join(SCRATCH_DIR, f"wdl-{web_id}-{os.getpid()}-{int(time.time()*1000)}")
+        extract_target = os.path.join(stage_root, "out")
+        os.makedirs(extract_target, exist_ok=True)
+        dl_dir = stage_root
+        aria_conns = ("4", "--disk-cache=64M")
     archive_path = os.path.join(
-        out_dir, f"src-{os.getpid()}-{int(time.time()*1000)}" + (ext_of(file_name or "") or ".rar"))
-    log(f"downloading archive web_id={web_id} file={file_name or os.path.basename(archive_path)}")
+        dl_dir, f"src-{os.getpid()}-{int(time.time()*1000)}" + (ext_of(file_name or "") or ".rar"))
+    log(f"downloading archive web_id={web_id} mode={'ssd-scratch' if stage_root else 'hdd-seq'} file={file_name or os.path.basename(archive_path)}")
     if progress_cb:
         progress_cb("Descargando...", 0)
     t_dl = time.time()
@@ -1248,10 +1407,10 @@ def download_and_extract(web_id, file_id, file_name=None, expected_size=0, progr
         aria2 = shutil.which("aria2c")
         if aria2:
             proc = subprocess.Popen(
-                [aria2, "-x", "8", "-s", "8", "-k", "1M", "--file-allocation=none",
+                [aria2, "-x", aria_conns[0], "-s", aria_conns[0], "-k", "1M", aria_conns[1], "--file-allocation=none",
                  "--allow-overwrite=true", "--auto-file-renaming=false", "--quiet=true",
                  "--connect-timeout=15", "--timeout=30", "--max-tries=3", "--retry-wait=2",
-                 "-U", UA, "-d", out_dir, "-o", os.path.basename(archive_path), real],
+                 "-U", UA, "-d", dl_dir, "-o", os.path.basename(archive_path), real],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             dl_deadline = t_dl + 900
@@ -1283,9 +1442,9 @@ def download_and_extract(web_id, file_id, file_name=None, expected_size=0, progr
         t_ex = time.time()
         if progress_cb:
             progress_cb("Procesando video...", None)
-        log(f"extracting web_id={web_id} archive={os.path.basename(archive_path)} -> {out_dir}")
+        log(f"extracting web_id={web_id} archive={os.path.basename(archive_path)} -> {extract_target}")
         try:
-            subprocess.run(["bsdtar", "-xf", archive_path, "-C", out_dir], check=True, timeout=600)
+            subprocess.run(["bsdtar", "-xf", archive_path, "-C", extract_target], check=True, timeout=600)
         except subprocess.CalledProcessError as e:
             # likely encrypted (bsdtar can't do crypto): try unrar or 7z with known passwords
             log(f"bsdtar failed web_id={web_id} rc={e.returncode}; trying {len(ARCHIVE_PASSWORDS)} password(s)")
@@ -1293,24 +1452,37 @@ def download_and_extract(web_id, file_id, file_name=None, expected_size=0, progr
             is_7z = archive_path.lower().endswith(".7z")
             for idx, pw in enumerate(ARCHIVE_PASSWORDS, 1):
                 if is_7z and sevenzip:
-                    cmd = [sevenzip, "x", "-y", f"-p{pw}", f"-o{out_dir}", archive_path]
+                    cmd = [sevenzip, "x", "-y", f"-p{pw}", f"-o{extract_target}", archive_path]
                 elif is_7z:
-                    cmd = ["bsdtar", "-xf", archive_path, "-C", out_dir, f"--passphrase={pw}"]
+                    cmd = ["bsdtar", "-xf", archive_path, "-C", extract_target, f"--passphrase={pw}"]
                 else:
-                    cmd = ["unrar", "x", "-o+", f"-p{pw}", archive_path, out_dir + "/"]
+                    cmd = ["unrar", "x", "-o+", f"-p{pw}", archive_path, extract_target + "/"]
                 r = subprocess.run(cmd, timeout=600, capture_output=True)
                 if r.returncode == 0:
                     log(f"archive extracted web_id={web_id} with password #{idx}")
                     break
                 # Multi-part archives: unrar returns 1 (warning) or 3 (archive broken/CRC/next volume missing),
                 # but valid playable files may have already been extracted from this part.
-                if r.returncode in (1, 2, 3) and _list_extracted_videos(out_dir):
+                if r.returncode in (1, 2, 3) and _list_extracted_videos(extract_target):
                     log(f"archive extractor exited {r.returncode} (multi-part volume) web_id={web_id}, found extracted playable videos")
                     break
             else:
                 log(f"extraction failed web_id={web_id}: no working password")
                 raise RuntimeError("extraction failed (encrypted archive, no working password)")
-        videos = _list_extracted_videos(out_dir)
+        for p in (archive_path, archive_path + ".aria2"):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+        if stage_root is not None:
+            if progress_cb:
+                progress_cb("Guardando video...", None)
+            t_mv = time.time()
+            videos = _stage_extracted_videos(extract_target, out_dir)
+            log(f"staged web_id={web_id} from scratch to data in {time.time() - t_mv:.1f}s: {len(videos)} video(s) {videos[:5]}")
+        else:
+            videos = _list_extracted_videos(out_dir)
         log(f"extracted web_id={web_id} in {time.time() - t_ex:.1f}s: {len(videos)} video(s) {videos[:5]}")
         return videos
     finally:
@@ -1320,6 +1492,8 @@ def download_and_extract(web_id, file_id, file_name=None, expected_size=0, progr
                     os.remove(p)
                 except Exception:
                     pass
+        if stage_root and os.path.exists(stage_root):
+            shutil.rmtree(stage_root, ignore_errors=True)
 
 
 def ensure_webdl(link):
@@ -1358,6 +1532,30 @@ def _parse_ep_ctx(ctx):
     if m.group(3) and m.group(4) and m.group(5):
         paired_info = (int(m.group(3)), int(m.group(4)), int(m.group(5)))
     return ss, ee, paired_info
+
+
+def _reconcile_ep_ctx(ctx, req_id):
+    """Heal stale paired ep_ctx in persisted /r/ URLs when localized season metadata is pre-combined 1:1."""
+    if not ctx or not req_id or ctx == req_id:
+        return ctx
+    m_req = re.match(r"^(tt\d+|tmdb:\d+):(\d+):(\d+)$", (req_id or "").strip())
+    if not m_req:
+        return ctx
+    ext_id, req_s, req_e = m_req.group(1), int(m_req.group(2)), int(m_req.group(3))
+    ctx_s, ctx_e, paired_info = _parse_ep_ctx(ctx)
+    if ctx_s != req_s or ctx_e is None:
+        return ctx
+    paired_ep = paired_info[0] if paired_info else ctx_e
+    if paired_ep >= req_e and ctx_e >= req_e:
+        return ctx
+    meta = cinemeta_meta("series", ext_id)
+    tmdb_id = meta.get("tmdb_id") if meta else None
+    if not tmdb_id:
+        return ctx
+    ep_map, paired_total, raw_total = build_paired_episode_map(tmdb_season_episodes(tmdb_id, req_s))
+    if ep_map and ep_map.get(req_e) == req_e and 0 < paired_total < raw_total:
+        return f"{ext_id}:{req_s}:{req_e}~{req_e}/{paired_total}/{raw_total}"
+    return ctx
 
 
 def pick_episode(files, ctx):
@@ -1586,6 +1784,20 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/manifest.json":
             return self._send(200, json.dumps(MANIFEST).encode())
 
+        if re.match(r"^/(?:stremio/[^/]+/[^/]+/)?meta/series/[^/]+\.json$", path):
+            try:
+                raw = http_get(f"{META_UPSTREAM}{self.path}", timeout=25)
+                return self._send(200, sanitize_series_meta_bytes(raw))
+            except urllib.error.HTTPError as e:
+                try:
+                    err_body = e.read()
+                except Exception:
+                    err_body = b""
+                return self._send(e.code, err_body, e.headers.get("Content-Type", "application/json"))
+            except Exception as e:
+                log(f"meta sanitize upstream error: {e}")
+                return self._send(502, b'{"meta":null}')
+
         m = re.match(r"^/stream/(movie|series)/([^/]+)\.json$", path)
         if m:
             try:
@@ -1604,6 +1816,7 @@ class Handler(BaseHTTPRequestHandler):
                 req_id = parts[2] if len(parts) > 2 else ctx
             except Exception:
                 return self._send(400, b"bad link", "text/plain")
+            ctx = _reconcile_ep_ctx(ctx, req_id)
             log(f"resolve {link[:80]}")
             (kind, target) = resolve_async(link, ctx or None) or (None, "error")
             if kind == "redirect":
@@ -1721,6 +1934,7 @@ def janitor():
                         changed = True
                 if changed:
                     save_links()
+            _cleanup_scratch(7200)
         except Exception as e:
             log(f"janitor error: {e}")
 
@@ -1762,7 +1976,8 @@ def jellyfin_playback_watcher():
 
 if __name__ == "__main__":
     load_links()
-    log(f"webdl-bridge on :{PORT} indexers={INDEXERS} prefetch={PREFETCH} prefetch_next={PREFETCH_NEXT}")
+    _cleanup_scratch(0)
+    log(f"webdl-bridge on :{PORT} indexers={INDEXERS} prefetch={PREFETCH} prefetch_next={PREFETCH_NEXT} scratch={bool(SCRATCH_DIR)}")
     threading.Thread(target=janitor, daemon=True).start()
     if PREFETCH_NEXT and JELLYFIN_URL and JELLYFIN_API_KEY:
         threading.Thread(target=jellyfin_playback_watcher, daemon=True).start()
