@@ -53,6 +53,9 @@ PREFETCH = os.environ.get("PREFETCH", "false").lower() == "true"
 PREFETCH_NEXT = os.environ.get("PREFETCH_NEXT", "true").lower() == "true"
 AIOSTREAMS_URL = os.environ.get("AIOSTREAMS_URL", "").rstrip("/")
 META_UPSTREAM = os.environ.get("META_UPSTREAM", "http://localhost:4000").rstrip("/")
+META_AUTO_MERGE_SHORT = os.environ.get("META_AUTO_MERGE_SHORT", "true").lower() == "true"
+META_MERGE_SHORT_IDS = {x.strip().lower() for x in os.environ.get("META_MERGE_SHORT_IDS", "").split(",") if x.strip()}
+META_NO_MERGE_SHORT_IDS = {x.strip().lower() for x in os.environ.get("META_NO_MERGE_SHORT_IDS", "").split(",") if x.strip()}
 JELLYFIN_URL = os.environ.get("JELLYFIN_URL", "").rstrip("/")
 JELLYFIN_API_KEY = os.environ.get("JELLYFIN_API_KEY", "").strip()
 JELLYFIN_POLL_INTERVAL = int(os.environ.get("JELLYFIN_POLL_INTERVAL", "30"))
@@ -257,6 +260,7 @@ def tmdb_season_episodes(tmdb_id, season):
                 "episode_number": e.get("episode_number"),
                 "runtime": e.get("runtime"),
                 "name": e.get("name") or "",
+                "air_date": (e.get("air_date") or "")[:10],
             }
             for e in (data.get("episodes") or [])
             if e.get("episode_number")
@@ -272,6 +276,67 @@ def tmdb_season_episodes(tmdb_id, season):
 
 
 _GENERIC_EP_NAME_RE = re.compile(r"^(?:episodio|episode|cap[ií]tulo)\s+\d+$", re.I)
+
+
+def _parse_runtime_min(val):
+    if isinstance(val, (int, float)):
+        return int(val)
+    if isinstance(val, str):
+        m = re.search(r"\d+", val)
+        if m:
+            return int(m.group(0))
+    return 0
+
+
+def _episode_air_date(e):
+    d = (e.get("air_date") or e.get("firstAired") or e.get("released") or "")
+    return str(d).strip()[:10]
+
+
+def _group_short_episodes(ordered):
+    """Group short-segment episodes (<=15m) into combined ~22m broadcast episodes."""
+    if not ordered:
+        return []
+    runtimes = [_parse_runtime_min(e.get("runtime")) for e in ordered]
+    short_count = sum(1 for r in runtimes if 0 < r <= 15)
+    if short_count < len(ordered) * 0.6:
+        return []
+    groups = []
+    acc = 0
+    for i, e in enumerate(ordered):
+        rt = runtimes[i] or 11
+        cur_d = _episode_air_date(e)
+        prev_d = _episode_air_date(ordered[i - 1]) if i > 0 else ""
+        next_d = _episode_air_date(ordered[i + 1]) if i + 1 < len(ordered) else ""
+        date_boundary = bool(cur_d and prev_d and cur_d != prev_d and cur_d == next_d)
+        if acc == 0 or acc + rt > 26 or date_boundary:
+            groups.append([e])
+            acc = rt
+        else:
+            groups[-1].append(e)
+            acc += rt
+    return groups
+
+
+def _should_merge_short_season(ordered, *ids):
+    norm_ids = {str(x).strip().lower() for x in ids if x}
+    if norm_ids & META_NO_MERGE_SHORT_IDS:
+        return False
+    if norm_ids & META_MERGE_SHORT_IDS:
+        return True
+    if not META_AUTO_MERGE_SHORT or not ordered:
+        return False
+    if sum(1 for e in ordered if "/" in (e.get("name") or "")) >= len(ordered) * 0.5:
+        return False
+    counts = {}
+    for e in ordered:
+        d = _episode_air_date(e)
+        if d:
+            counts[d] = counts.get(d, 0) + 1
+    if not counts:
+        return False
+    in_pairs = sum(c for c in counts.values() if 2 <= c <= 3)
+    return (in_pairs / len(ordered)) >= 0.65
 
 
 def _precombined_season_cutoff(ordered):
@@ -297,9 +362,9 @@ def _precombined_season_cutoff(ordered):
     return None
 
 
-def sanitize_series_meta_bytes(raw_bytes):
-    """Prune trailing phantom 'Episodio N' placeholders from seasons whose localized
-    metadata already packs combined 'A / B' broadcast episodes into 1..K."""
+def sanitize_series_meta_bytes(raw_bytes, req_id=None):
+    """Prune trailing phantom 'Episodio N' placeholders from pre-combined es-MX seasons,
+    and auto-merge paired short-segment episodes (<=15m) emitted in 2-3/day blocks."""
     try:
         doc = json.loads(raw_bytes)
     except Exception:
@@ -315,7 +380,9 @@ def sanitize_series_meta_bytes(raw_bytes):
         if isinstance(s, int) and s > 0:
             by_season.setdefault(s, []).append((idx, v))
 
+    series_ids = (req_id, meta.get("id"), meta.get("imdb_id"))
     drop_indices = set()
+    replace_first = {}
     changes = []
     for s, pairs in sorted(by_season.items()):
         ordered_pairs = sorted(
@@ -328,47 +395,75 @@ def sanitize_series_meta_bytes(raw_bytes):
             for orig_idx, _ in ordered_pairs[k:]:
                 drop_indices.add(orig_idx)
             changes.append(f"S{s} {len(ordered_vids)}->{k}")
+            continue
+        if _should_merge_short_season(ordered_vids, *series_ids):
+            groups = _group_short_episodes(ordered_vids)
+            if 0 < len(groups) < len(ordered_vids):
+                first_id = str(ordered_vids[0].get("id") or "")
+                id_base = first_id.rsplit(":", 2)[0] if first_id.count(":") >= 2 else (meta.get("id") or req_id or "")
+                merged = []
+                for ep_num, grp in enumerate(groups, 1):
+                    base = dict(grp[0])
+                    if id_base:
+                        base["id"] = f"{id_base}:{s}:{ep_num}"
+                    base["episode"] = ep_num
+                    base["number"] = ep_num
+                    raw_names = [
+                        (x.get("name") or "").strip()
+                        for x in grp
+                        if (x.get("name") or "").strip() and not _GENERIC_EP_NAME_RE.match((x.get("name") or "").strip())
+                    ]
+                    uniq_names = list(dict.fromkeys(raw_names))
+                    base["name"] = " / ".join(uniq_names) if uniq_names else f"Episodio {ep_num}"
+                    ovs = list(dict.fromkeys((x.get("overview") or "").strip() for x in grp if (x.get("overview") or "").strip()))
+                    if ovs:
+                        base["overview"] = "\n\n".join(ovs)
+                    descs = list(dict.fromkeys((x.get("description") or "").strip() for x in grp if (x.get("description") or "").strip()))
+                    if descs:
+                        base["description"] = "\n\n".join(descs)
+                    total_rt = sum(_parse_runtime_min(x.get("runtime")) or 11 for x in grp)
+                    base["runtime"] = f"{total_rt}min"
+                    merged.append(base)
+                replace_first[ordered_pairs[0][0]] = merged
+                for orig_idx, _ in ordered_pairs[1:]:
+                    drop_indices.add(orig_idx)
+                changes.append(f"S{s} {len(ordered_vids)}->{len(merged)}m")
 
-    if not drop_indices:
+    if not drop_indices and not replace_first:
         return raw_bytes
 
-    meta["videos"] = [v for idx, v in enumerate(videos) if idx not in drop_indices]
+    new_videos = []
+    for idx, v in enumerate(videos):
+        if idx in replace_first:
+            new_videos.extend(replace_first[idx])
+        elif idx not in drop_indices:
+            new_videos.append(v)
+    meta["videos"] = new_videos
     log(f"sanitized meta {meta.get('id') or meta.get('name')}: {', '.join(changes)}")
     return json.dumps(doc, ensure_ascii=False).encode("utf-8")
 
 
-def build_paired_episode_map(episodes):
+def build_paired_episode_map(episodes, series_ids=()):
     """Map short-segment episode numbers (<=15m) into combined ~22m broadcast episodes.
-    Detects seasons where localized metadata already packs combined 'A / B' titles into
-    1..K with untranslated 'Episodio N' placeholders in K+1..N, preserving 1:1 numbering
-    for 1..K while still mapping >K segment requests into 1..K.
+    Preserves 1:1 numbering for 1..K when localized metadata is pre-combined or auto-merged.
     Returns (ep_map, paired_total, raw_total); ep_map is empty if season is not short-segment."""
     if not episodes:
         return {}, 0, 0
-    runtimes = [e.get("runtime") or 0 for e in episodes]
-    short_count = sum(1 for r in runtimes if 0 < r <= 15)
-    if short_count < len(episodes) * 0.6:
-        return {}, 0, len(episodes)
     ordered = sorted(
         [e for e in episodes if e.get("episode_number")],
         key=lambda x: x["episode_number"],
     )
     if not ordered:
         return {}, 0, len(episodes)
+    groups = _group_short_episodes(ordered)
+    if not groups:
+        return {}, 0, len(ordered)
     ep_map = {}
-    cur_ep = 0
-    acc = 0
-    for e in ordered:
-        num = e["episode_number"]
-        rt = e.get("runtime") or 11
-        if acc == 0 or acc + rt > 26:
-            cur_ep += 1
-            acc = rt
-        else:
-            acc += rt
-        ep_map[num] = cur_ep
+    for cur_ep, grp in enumerate(groups, 1):
+        for e in grp:
+            ep_map[e["episode_number"]] = cur_ep
 
-    paired_total, raw_total = cur_ep, len(ordered)
+    paired_total, raw_total = len(groups), len(ordered)
     k = _precombined_season_cutoff(ordered) if 0 < paired_total < raw_total else None
     if k is not None:
         head, tail = ordered[:k], ordered[k:]
@@ -379,6 +474,10 @@ def build_paired_episode_map(episodes):
         for e in tail:
             n = e["episode_number"]
             ep_map[n] = min(paired_total, ep_map.get(n, paired_total))
+    elif 0 < paired_total < raw_total and _should_merge_short_season(ordered, *series_ids):
+        for e in ordered:
+            n = e["episode_number"]
+            ep_map[n] = n if n <= paired_total else min(paired_total, ep_map.get(n, paired_total))
     return ep_map, paired_total, raw_total
 
 
@@ -722,7 +821,13 @@ def resolve_next_episode_id(req_id):
             ordered = sorted([e for e in eps if e.get("episode_number")], key=lambda x: x["episode_number"])
             if ordered:
                 k = _precombined_season_cutoff(ordered)
-                max_ep = ordered[k - 1]["episode_number"] if k is not None else ordered[-1]["episode_number"]
+                if k is not None:
+                    max_ep = ordered[k - 1]["episode_number"]
+                elif _should_merge_short_season(ordered, ext_id, f"tmdb:{tmdb_id}"):
+                    groups = _group_short_episodes(ordered)
+                    max_ep = len(groups) if groups else ordered[-1]["episode_number"]
+                else:
+                    max_ep = ordered[-1]["episode_number"]
                 if episode > max_ep:
                     return None
                 if episode == max_ep:
@@ -1266,7 +1371,8 @@ def streams_for(media_type, req_id):
         season_pairing = ({}, 0, 0)
         if season_fut:
             try:
-                season_pairing = build_paired_episode_map(season_fut.result(timeout=6))
+                s_ids = (ext_id, f"tmdb:{meta.get('tmdb_id')}" if meta.get("tmdb_id") else None)
+                season_pairing = build_paired_episode_map(season_fut.result(timeout=6), series_ids=s_ids)
             except Exception as e:
                 log(f"season metadata error for {req_id}: {e}")
 
@@ -1552,7 +1658,10 @@ def _reconcile_ep_ctx(ctx, req_id):
     tmdb_id = meta.get("tmdb_id") if meta else None
     if not tmdb_id:
         return ctx
-    ep_map, paired_total, raw_total = build_paired_episode_map(tmdb_season_episodes(tmdb_id, req_s))
+    ep_map, paired_total, raw_total = build_paired_episode_map(
+        tmdb_season_episodes(tmdb_id, req_s),
+        series_ids=(ext_id, f"tmdb:{tmdb_id}"),
+    )
     if ep_map and ep_map.get(req_e) == req_e and 0 < paired_total < raw_total:
         return f"{ext_id}:{req_s}:{req_e}~{req_e}/{paired_total}/{raw_total}"
     return ctx
@@ -1784,10 +1893,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/manifest.json":
             return self._send(200, json.dumps(MANIFEST).encode())
 
-        if re.match(r"^/(?:stremio/[^/]+/[^/]+/)?meta/series/[^/]+\.json$", path):
+        m_meta = re.match(r"^/(?:stremio/[^/]+/[^/]+/)?meta/series/([^/]+)\.json$", path)
+        if m_meta:
             try:
                 raw = http_get(f"{META_UPSTREAM}{self.path}", timeout=25)
-                return self._send(200, sanitize_series_meta_bytes(raw))
+                return self._send(200, sanitize_series_meta_bytes(raw, req_id=urllib.parse.unquote(m_meta.group(1))))
             except urllib.error.HTTPError as e:
                 try:
                     err_body = e.read()
