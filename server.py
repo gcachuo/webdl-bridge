@@ -49,6 +49,9 @@ SCRATCH_MIN_FREE_BYTES = int(float(os.environ.get("SCRATCH_MIN_FREE_GB", "50")) 
 STATE_FILE = os.path.join(DATA_DIR, "links.json")
 TORZNAB_TIMEOUT = int(os.environ.get("TORZNAB_TIMEOUT", "10"))
 STREAM_TTL = int(os.environ.get("STREAM_TTL", "900"))
+INDEXER_FAIL_THRESHOLD = int(os.environ.get("INDEXER_FAIL_THRESHOLD", "2"))
+INDEXER_COOLDOWN = int(os.environ.get("INDEXER_COOLDOWN", "180"))
+TORZNAB_ERR_TTL = int(os.environ.get("TORZNAB_ERR_TTL", "60"))
 PREFETCH = os.environ.get("PREFETCH", "false").lower() == "true"
 PREFETCH_NEXT = os.environ.get("PREFETCH_NEXT", "true").lower() == "true"
 AIOSTREAMS_URL = os.environ.get("AIOSTREAMS_URL", "").rstrip("/")
@@ -81,7 +84,8 @@ _stream_cache = {}   # req_id -> (ts, streams)
 _failed = {}         # link -> ts of permanent resolve failure
 _meta_cache = {}     # (media_type, ext_id) -> (ts, meta)
 _caps_cache = {}     # indexer -> (ts, {"tv_available": bool, "supports_ep": bool})
-_torznab_cache = {}  # cache_key -> (ts, items)
+_torznab_cache = {}  # cache_key -> (ts, items, is_err)
+_indexer_health = {}  # indexer -> {"fails": int, "cooldown_until": float}
 _season_meta_cache = {}  # (tmdb_id, season) -> (ts, episodes)
 _prefetched_next = {}  # next_id -> ts
 _progress = {}         # link -> {"phase": str, "pct": int | None, "ts": float}
@@ -512,12 +516,45 @@ def indexer_caps(indexer):
     return dict(caps)
 
 
-def torznab_items(indexer, params, errors=None, cache_key=None):
+def _indexer_in_cooldown(indexer):
+    now = time.time()
+    with _lock:
+        st = _indexer_health.get(indexer)
+        if not st:
+            return False
+        if now < st.get("cooldown_until", 0):
+            return True
+        if st.get("cooldown_until", 0) > 0:
+            st["cooldown_until"] = 0
+            st["fails"] = 0
+        return False
+
+
+def _record_indexer_ok(indexer):
+    with _lock:
+        if indexer in _indexer_health:
+            _indexer_health[indexer] = {"fails": 0, "cooldown_until": 0}
+
+
+def _record_indexer_fail(indexer):
+    now = time.time()
+    with _lock:
+        st = _indexer_health.setdefault(indexer, {"fails": 0, "cooldown_until": 0})
+        st["fails"] += 1
+        if st["fails"] >= INDEXER_FAIL_THRESHOLD and INDEXER_COOLDOWN > 0:
+            st["cooldown_until"] = now + INDEXER_COOLDOWN
+            log(f"indexer {indexer} entered cooldown for {INDEXER_COOLDOWN}s after {st['fails']} consecutive failures")
+
+
+def torznab_items(indexer, params, errors=None, cache_key=None, net_events=None):
     now = time.time()
     if cache_key is not None:
         with _lock:
             cached = _torznab_cache.get(cache_key)
             if cached and (now - cached[0] < STREAM_TTL):
+                is_err = cached[2] if len(cached) > 2 else False
+                if is_err and errors is not None:
+                    errors.append(indexer)
                 return [dict(it) for it in cached[1]]
 
     qs = {"apikey": JACKETT_APIKEY, "extended": "1", "limit": "100", **params}
@@ -528,11 +565,22 @@ def torznab_items(indexer, params, errors=None, cache_key=None):
         log(f"torznab {indexer} {params.get('q','')!r} failed: {e}")
         if errors is not None:
             errors.append(indexer)
+        if net_events is not None:
+            with _lock:
+                net_events["fail"].add(indexer)
+        if cache_key is not None and TORZNAB_ERR_TTL > 0:
+            with _lock:
+                _torznab_cache[cache_key] = (time.time() - STREAM_TTL + TORZNAB_ERR_TTL, [], True)
+                if len(_torznab_cache) > 1000:
+                    _torznab_cache.clear()
         return []
     try:
         root = ET.fromstring(xml)
     except ET.ParseError:
         return []
+    if net_events is not None:
+        with _lock:
+            net_events["ok"].add(indexer)
     items = []
     for it in root.iter("item"):
         def tag(name):
@@ -562,7 +610,7 @@ def torznab_items(indexer, params, errors=None, cache_key=None):
 
     if cache_key is not None:
         with _lock:
-            _torznab_cache[cache_key] = (now, items)
+            _torznab_cache[cache_key] = (time.time(), items, False)
             if len(_torznab_cache) > 1000:
                 _torznab_cache.clear()
 
@@ -1252,13 +1300,24 @@ def clean_stream_title(raw_title):
     return t.strip(" .")
 
 
-def _search_pack_indexer(indexer, titles, media_type, year, errors):
-    """Sequentially query titles for a slow/pack indexer, stopping on first match."""
+def _search_pack_indexer(indexer, titles, media_type, year, errors, net_events=None):
+    """Sequentially query titles for a slow/pack indexer, stopping on first match or error."""
     t_mode = "tvsearch" if media_type == "series" else "search"
     cache_tag = "tv_pack" if media_type == "series" else "movie_pack"
     items = []
     for t in titles:
-        res = torznab_items(indexer, {"t": t_mode, "q": t, "limit": 500}, errors, cache_key=(indexer, cache_tag, t.lower()))
+        ix_errs = []
+        res = torznab_items(
+            indexer,
+            {"t": t_mode, "q": t, "limit": 500},
+            ix_errs,
+            cache_key=(indexer, cache_tag, t.lower()),
+            net_events=net_events,
+        )
+        if ix_errs:
+            if errors is not None:
+                errors.extend(ix_errs)
+            break
         items.extend(res)
         if any(item_matches_request(it, media_type, titles, year) for it in res):
             break
@@ -1294,7 +1353,13 @@ def streams_for(media_type, req_id):
         orig = (meta.get("original_name") or "").strip()
         titles = [t for t in dict.fromkeys([orig, name]) if t]
 
-        caps_futs = {ix: _pool.submit(indexer_caps, ix) for ix in INDEXERS}
+        active_indexers = []
+        for ix in INDEXERS:
+            if _indexer_in_cooldown(ix):
+                log(f"skipping indexer {ix} (cooldown)")
+            else:
+                active_indexers.append(ix)
+        caps_futs = {ix: _pool.submit(indexer_caps, ix) for ix in active_indexers}
         season_fut = None
         if media_type == "series" and season is not None and meta.get("tmdb_id"):
             season_fut = _pool.submit(tmdb_season_episodes, meta.get("tmdb_id"), season)
@@ -1308,53 +1373,67 @@ def streams_for(media_type, req_id):
                 caps_by_ix[ix] = {"tv_available": True, "supports_ep": True}
 
         seen, found, skipped, errors = set(), [], 0, []
-        futures = []
-        for indexer in INDEXERS:
+        net_events = {"ok": set(), "fail": set()}
+        futures = {}
+        for indexer in active_indexers:
             caps = caps_by_ix.get(indexer, {"tv_available": True, "supports_ep": True})
             if media_type == "series" and season is not None:
                 if not caps.get("tv_available", True):
                     continue
                 if not caps.get("supports_ep", True):
-                    futures.append(_pool.submit(_search_pack_indexer, indexer, titles, media_type, year, errors))
+                    fut = _pool.submit(_search_pack_indexer, indexer, titles, media_type, year, errors, net_events)
+                    futures[fut] = indexer
                 else:
                     for t in titles:
-                        futures.append(_pool.submit(
+                        fut = _pool.submit(
                             torznab_items,
                             indexer,
                             {"t": "tvsearch", "q": t, "season": season, "ep": episode, "limit": 500},
                             errors,
                             (indexer, "tv_ep", t.lower(), season, episode),
-                        ))
+                            net_events,
+                        )
+                        futures[fut] = indexer
             else:
                 if not caps.get("supports_ep", True):
-                    futures.append(_pool.submit(_search_pack_indexer, indexer, titles, media_type, year, errors))
+                    fut = _pool.submit(_search_pack_indexer, indexer, titles, media_type, year, errors, net_events)
+                    futures[fut] = indexer
                 else:
                     for t in titles:
                         q_year = f"{t} {year}".strip()
-                        futures.append(_pool.submit(
+                        fut = _pool.submit(
                             torznab_items,
                             indexer,
                             {"t": "search", "q": q_year, "limit": 500},
                             errors,
                             (indexer, "movie", q_year.lower()),
-                        ))
-                        futures.append(_pool.submit(
+                            net_events,
+                        )
+                        futures[fut] = indexer
+                        fut2 = _pool.submit(
                             torznab_items,
                             indexer,
                             {"t": "search", "q": t, "limit": 500},
                             errors,
                             (indexer, "movie", t.lower()),
-                        ))
+                            net_events,
+                        )
+                        futures[fut2] = indexer
 
-        done, pending = concurrent.futures.wait(futures, timeout=TORZNAB_TIMEOUT + 0.5)
-        for _ in pending:
+        done, pending = concurrent.futures.wait(futures.keys(), timeout=TORZNAB_TIMEOUT + 0.5)
+        for f in pending:
+            with _lock:
+                net_events["fail"].add(futures[f])
             errors.append("timeout")
 
         for f in done:
+            ix = futures[f]
             try:
                 res = f.result()
             except Exception as e:
                 log(f"torznab future exception: {e}")
+                with _lock:
+                    net_events["fail"].add(ix)
                 errors.append("error")
                 res = []
             for it in res:
@@ -1365,6 +1444,14 @@ def streams_for(media_type, req_id):
                     skipped += 1
                     continue
                 found.append(it)
+        with _lock:
+            failed_ix = set(net_events["fail"])
+            ok_ix = set(net_events["ok"])
+        for ix in active_indexers:
+            if ix in failed_ix:
+                _record_indexer_fail(ix)
+            elif ix in ok_ix:
+                _record_indexer_ok(ix)
         if skipped:
             log(f"filtered {skipped} mismatched items for '{name}'")
 
