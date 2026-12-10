@@ -91,6 +91,7 @@ _prefetched_next = {}  # next_id -> ts
 _progress = {}         # link -> {"phase": str, "pct": int | None, "ts": float}
 _ph_cache = {}         # (link, is_probe) -> (ts, bucket_key, path)
 _active_req_ids = {}   # req_id -> link (in-flight foreground download)
+_cm_videos_cache = {}  # imdb_id -> (ts, {season: [video, ...]})
 _lock = threading.Lock()
 _pool = concurrent.futures.ThreadPoolExecutor(max_workers=16)
 _bg_pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
@@ -286,6 +287,9 @@ def _parse_runtime_min(val):
     if isinstance(val, (int, float)):
         return int(val)
     if isinstance(val, str):
+        hm = re.search(r"(\d+)\s*h\s*(\d+)?", val, re.I)
+        if hm:
+            return int(hm.group(1)) * 60 + int(hm.group(2) or 0)
         m = re.search(r"\d+", val)
         if m:
             return int(m.group(0))
@@ -366,9 +370,72 @@ def _precombined_season_cutoff(ordered):
     return None
 
 
+def _cinemeta_season_videos(imdb_id):
+    """Fetch and cache Cinemeta videos grouped by season (TTL 24h) for missing-episode backfill."""
+    if not (imdb_id and str(imdb_id).startswith("tt")):
+        return {}
+    now = time.time()
+    with _lock:
+        hit = _cm_videos_cache.get(imdb_id)
+        if hit and now - hit[0] < 86400:
+            return hit[1]
+    by_s = {}
+    try:
+        d = json.loads(http_get(f"https://v3-cinemeta.strem.io/meta/series/{imdb_id}.json", timeout=4))
+        for v in (d.get("meta") or {}).get("videos") or []:
+            s = v.get("season")
+            if isinstance(s, int) and s > 0:
+                by_s.setdefault(s, []).append(v)
+        for s in by_s:
+            by_s[s].sort(key=lambda x: x.get("episode") or x.get("number") or 0)
+    except Exception:
+        return {}
+    with _lock:
+        _cm_videos_cache[imdb_id] = (now, by_s)
+        if len(_cm_videos_cache) > 500:
+            _cm_videos_cache.clear()
+    return by_s
+
+
+def _split_long_merged_episodes(ordered_vids, season, id_base):
+    """Split multi-part long episodes (e.g. 72min 'I / II / III') into individual episodes
+    and renumber subsequent episodes in the season. Returns new list if changed, else None."""
+    out = []
+    changed = False
+    ep_num = 1
+    for v in ordered_vids:
+        rt = _parse_runtime_min(v.get("runtime"))
+        name = (v.get("name") or "").strip()
+        parts = [p.strip() for p in name.split(" / ") if p.strip()] if " / " in name else []
+        if rt >= 45 and len(parts) >= 2 and (rt / len(parts)) >= 18:
+            changed = True
+            part_rt = max(20, round(rt / len(parts)))
+            for p_name in parts:
+                nv = dict(v)
+                if id_base:
+                    nv["id"] = f"{id_base}:{season}:{ep_num}"
+                nv["episode"] = ep_num
+                nv["number"] = ep_num
+                nv["name"] = p_name
+                nv["runtime"] = f"{part_rt}min"
+                out.append(nv)
+                ep_num += 1
+        else:
+            nv = dict(v) if changed else v
+            if changed:
+                if id_base:
+                    nv["id"] = f"{id_base}:{season}:{ep_num}"
+                nv["episode"] = ep_num
+                nv["number"] = ep_num
+            out.append(nv)
+            ep_num += 1
+    return out if changed else None
+
+
 def sanitize_series_meta_bytes(raw_bytes, req_id=None):
     """Prune trailing phantom 'Episodio N' placeholders from pre-combined es-MX seasons,
-    and auto-merge paired short-segment episodes (<=15m) emitted in 2-3/day blocks."""
+    auto-merge paired short-segment episodes (<=15m), split multi-part long episodes (>=45m),
+    and backfill missing trailing episodes from Cinemeta when TMDB truncates a normal season."""
     try:
         doc = json.loads(raw_bytes)
     except Exception:
@@ -385,6 +452,8 @@ def sanitize_series_meta_bytes(raw_bytes, req_id=None):
             by_season.setdefault(s, []).append((idx, v))
 
     series_ids = (req_id, meta.get("id"), meta.get("imdb_id"))
+    imdb_id = next((str(x) for x in (meta.get("imdb_id"), req_id, meta.get("id")) if x and str(x).startswith("tt")), None)
+    cm_by_s = None
     drop_indices = set()
     replace_first = {}
     changes = []
@@ -432,6 +501,47 @@ def sanitize_series_meta_bytes(raw_bytes, req_id=None):
                 for orig_idx, _ in ordered_pairs[1:]:
                     drop_indices.add(orig_idx)
                 changes.append(f"S{s} {len(ordered_vids)}->{len(merged)}m")
+                continue
+
+        if not _group_short_episodes(ordered_vids):
+            first_id = str(ordered_vids[0].get("id") or "")
+            id_base = first_id.rsplit(":", 2)[0] if first_id.count(":") >= 2 else (meta.get("id") or req_id or "")
+            split_vids = _split_long_merged_episodes(ordered_vids, s, id_base)
+            cur_vids = split_vids or ordered_vids
+            cur_nums = [v.get("episode") or v.get("number") or 0 for v in cur_vids]
+            if (
+                imdb_id
+                and len(cur_vids) < 20
+                and sorted(cur_nums) == list(range(1, len(cur_vids) + 1))
+            ):
+                if cm_by_s is None:
+                    cm_by_s = _cinemeta_season_videos(imdb_id)
+                cm_eps = sorted(
+                    cm_by_s.get(s) or [],
+                    key=lambda v: v.get("episode") or v.get("number") or 0,
+                )
+                cm_nums = [v.get("episode") or v.get("number") or 0 for v in cm_eps]
+                if (
+                    sorted(cm_nums) == list(range(1, len(cm_nums) + 1))
+                    and 0 < len(cm_nums) - len(cur_vids) <= 4
+                ):
+                    cur_vids = list(cur_vids)
+                    for cm_v in cm_eps[len(cur_vids):]:
+                        ep_num = cm_v.get("episode") or cm_v.get("number")
+                        nv = dict(cm_v)
+                        if id_base:
+                            nv["id"] = f"{id_base}:{s}:{ep_num}"
+                        nv["season"] = s
+                        nv["episode"] = ep_num
+                        nv["number"] = ep_num
+                        if not nv.get("name") and nv.get("title"):
+                            nv["name"] = nv["title"]
+                        cur_vids.append(nv)
+            if cur_vids is not ordered_vids:
+                replace_first[ordered_pairs[0][0]] = cur_vids
+                for orig_idx, _ in ordered_pairs[1:]:
+                    drop_indices.add(orig_idx)
+                changes.append(f"S{s} {len(ordered_vids)}->{len(cur_vids)}s")
 
     if not drop_indices and not replace_first:
         return raw_bytes
@@ -875,7 +985,12 @@ def resolve_next_episode_id(req_id):
                     groups = _group_short_episodes(ordered)
                     max_ep = len(groups) if groups else ordered[-1]["episode_number"]
                 else:
-                    max_ep = ordered[-1]["episode_number"]
+                    split_vids = _split_long_merged_episodes(ordered, season, "") if not _group_short_episodes(ordered) else None
+                    max_ep = len(split_vids) if split_vids else ordered[-1]["episode_number"]
+                    if ext_id.startswith("tt") and not _group_short_episodes(ordered) and max_ep < 20:
+                        cm_len = len(_cinemeta_season_videos(ext_id).get(season) or [])
+                        if cm_len > max_ep and cm_len - max_ep <= 4:
+                            max_ep = cm_len
                 if episode > max_ep:
                     return None
                 if episode == max_ep:
@@ -1048,12 +1163,12 @@ def _is_secondary_volume(name: str) -> bool:
 
 
 _EPISODE_MARKER_RE = re.compile(
-    r"(?:\b[st]0*\d+\s*e0*\d+\b|\be0*\d+\s*-\s*e?0*\d+\b)", re.I
+    r"(?:\b[st]0*\d+\s*e0*\d+\b|\be0*\d+\s*-\s*e?0*\d+\b|\b(?:s|temporadas?|temp)[\s._-]*[\(\[]?0*\d+\b)", re.I
 )
 _RELEASE_SPLIT_RE = re.compile(
     r"(?:[\(\[]\s*(?:19\d{2}|20\d{2})\s*[\)\]]"
     r"|(?<=[\s._-])(?:19\d{2}|20\d{2})(?=[\s._-]+(?:full[\s._-]*hd|2160p|1080p|720p|576p|480p|4k|web[\s._-]*dl|webrip|hdrip|dvdrip|bdrip|brrip|bluray|blu[\s._-]*ray|remux|hdtv|latino|castellano|spanish|english|dual|mega|mediafire|gdrive|1fichier|megaup)\b)"
-    r"|\b(?:full[\s._-]*hd|2160p|1080p|720p|576p|480p|4k|web[\s._-]*dl|webrip|hdrip|dvdrip|bdrip|brrip|bluray|blu[\s._-]*ray|remux|hdtv|s\d{1,2}e\d{1,3}|t\d{1,2}[\s._-]*e\d{1,3}|temporada[\s._-]*\d+|latino|castellano)\b)",
+    r"|\b(?:full[\s._-]*hd|2160p|1080p|720p|576p|480p|4k|web[\s._-]*dl|webrip|hdrip|dvdrip|bdrip|brrip|bluray|blu[\s._-]*ray|remux|hdtv|s\d{1,2}e\d{1,3}|t\d{1,2}[\s._-]*e\d{1,3}|temp(?:oradas?)?[\s._-]*[\(\[]?\d+|latino|castellano)\b)",
     re.I,
 )
 
@@ -1124,6 +1239,11 @@ def item_matches_request(it, media_type, titles, year):
             return True
         if cand_nums != re.findall(r"\b\d+\b", target):
             continue
+        _sw = {"the", "de", "la", "el", "los", "las", "of", "a", "y", "and", "del"}
+        _ct = {w for w in cand.split() if w not in _sw}
+        _tt = {w for w in target.split() if w not in _sw}
+        if _ct and _ct == _tt:
+            return True
         if difflib.SequenceMatcher(None, cand, target).ratio() >= 0.92:
             return True
     return False
