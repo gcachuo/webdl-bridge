@@ -1420,6 +1420,42 @@ def clean_stream_title(raw_title):
     return t.strip(" .")
 
 
+def build_stream_filename(it, media_type, titles, year):
+    raw = it.get("title") or ""
+    fallback = clean_stream_title(raw)
+    if media_type != "series" or not re.fullmatch(r"(?:19|20)\d{2}", str(year or "")):
+        return fallback
+    split = _RELEASE_SPLIT_RE.search(raw)
+    if not split:
+        return fallback
+    head, tail = raw[:split.start()], raw[split.start():]
+    pack = re.match(
+        r"\btemp(?:oradas?)?[.\s:_-]*"
+        r"(?:\(\s*\d{1,2}(?:\s*[-,]\s*\d{1,2})*\s*\)"
+        r"|\[\s*\d{1,2}(?:\s*[-,]\s*\d{1,2})*\s*\]"
+        r"|\d{1,2}(?:[.\s,_-]+(?:y[.\s,_-]+)?\d{1,2})*)"
+        r"(?=$|[.\s,_-])", tail, re.I
+    )
+    if not pack:
+        return fallback
+    source_years = set(re.findall(r"\(\s*((?:19|20)\d{2})\s*\)", tail))
+    if source_years != {str(year)}:
+        return fallback
+    stopwords = {"the", "de", "la", "el", "los", "las", "of", "a", "y", "and", "del"}
+    candidate = _norm_title(head)
+    tokens = sorted(w for w in candidate.split() if w not in stopwords)
+    if not tokens:
+        return fallback
+    canonical = next((t for t in titles if t and
+        sorted(w for w in _norm_title(t).split() if w not in stopwords) == tokens and
+        re.findall(r"\b\d+\b", _norm_title(t)) == re.findall(r"\b\d+\b", candidate)), None)
+    if canonical is None:
+        return fallback
+    tail = tail[pack.end():]
+    tail = re.sub(r"\[\s*(?:19|20)\d{2}\s*\]|\(\s*(?:19|20)\d{2}\s*\)", "", tail)
+    return clean_stream_title(f"{canonical} ({year}) {tail}")
+
+
 def _search_pack_indexer(indexer, titles, media_type, year, errors, net_events=None):
     """Sequentially query titles for a slow/pack indexer, stopping on first match or error."""
     t_mode = "tvsearch" if media_type == "series" else "search"
@@ -1450,7 +1486,7 @@ def streams_for(media_type, req_id):
         cached_found = hit[1] if (hit and time.time() - hit[0] < STREAM_TTL) else None
 
     if cached_found:
-        ext_id, season, episode, name, found, season_pairing = cached_found
+        ext_id, season, episode, name, found, season_pairing, titles, year = cached_found
     else:
         parts = req_id.split(":")
         if req_id.startswith("tmdb:"):
@@ -1589,7 +1625,7 @@ def streams_for(media_type, req_id):
         if found:
             cache_ts = (time.time() - STREAM_TTL + 60) if errors else time.time()
             with _lock:
-                _stream_cache[req_id] = (cache_ts, (ext_id, season, episode, name, found, season_pairing))
+                _stream_cache[req_id] = (cache_ts, (ext_id, season, episode, name, found, season_pairing, titles, year))
                 if len(_stream_cache) > 500:
                     _stream_cache.clear()
 
@@ -1629,7 +1665,7 @@ def streams_for(media_type, req_id):
                 "behaviorHints": {
                     "service": "torbox",
                     "cached": is_cached,
-                    "filename": clean_title,
+                    "filename": build_stream_filename(it, media_type, titles, year),
                 },
             }
         )
