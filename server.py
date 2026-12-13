@@ -5,9 +5,15 @@ resolved through the TorBox webdl API (with server-side rar/zip extraction).
 Endpoints:
   GET /manifest.json
   GET /stream/<type>/<id>.json   (id = tt0115958 or tt1695360:4:1)
-  GET /r/<b64url>                (302 -> TorBox CDN link or extracted file)
+  GET /r/<b64url>                (302 -> hoster direct URL, TorBox CDN link or extracted file)
   GET /f/<web_id>                (serve extracted video, supports Range)
   GET /healthz
+
+Hosters with a direct extractor (WEBDL_DIRECT_HOSTERS, default
+streamtape.com,voe.sx; per-family host lists via WEBDL_STREAMTAPE_HOSTS /
+WEBDL_VOE_HOSTS, VOE internals via WEBDL_VOE_ALIAS_HOSTS / WEBDL_VOE_CDN_HOST_RES)
+are streamed straight from the hoster via 302 — no TorBox download, no byte
+proxying. TorBox webdl remains the sequential fallback when extraction fails.
 
 Latency budget: /stream answers within ~12-14s always (AIOStreams kills slow
 addons). Torznab queries run with hard timeouts and results are cached 15min.
@@ -16,14 +22,17 @@ PREFETCH=true).
 """
 
 import base64
+import codecs
 import concurrent.futures
 import difflib
 import hashlib
 import http.cookiejar
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -735,8 +744,589 @@ def host_of(url):
 _hosters = {"domains": set(), "ts": 0}
 
 
+# ---------------- Direct hoster streaming ----------------
+# Hosters con extractor propio se streamean directo (302 desde /r/) sin TorBox;
+# TorBox queda como fallback secuencial si el extractor falla. Los tokens
+# firmados viven solo en memoria (_direct_cache), nunca en links.json.
+
+DIRECT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+DIRECT_BUDGET_S = 4.0
+DIRECT_CACHE_MAX = 500
+DIRECT_CACHE_MIN_REMAINING_S = 60
+DIRECT_EMBED_MAX_BYTES = 512 * 1024
+
+_direct_cache = {}  # link -> {"url": str, "valid_until": float}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a):
+        return None
+
+
+def _http_get_bounded(url, timeout, max_bytes, headers=None):
+    """GET sin redirects; devuelve (status, headers, body) con body acotado.
+    Solo lee cuerpo para 200 (sin Range) o 206 (con Range); otro status -> body vacío."""
+    op = urllib.request.build_opener(_NoRedirect)
+    req = urllib.request.Request(url, headers={"User-Agent": DIRECT_UA, **(headers or {})})
+    want = 206 if any(k.lower() == "range" for k in (headers or {})) else 200
+    try:
+        r = op.open(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, e.headers, b""
+        finally:
+            e.close()
+    try:
+        if r.status != want:
+            return r.status, r.headers, b""
+        body = r.read(max_bytes if want == 206 else max_bytes + 1)
+        return r.status, r.headers, body
+    finally:
+        r.close()
+
+
+_ST_EMBED_RE = re.compile(
+    r"getElementById\(\s*(['\"])robotlink\1\s*\)\.innerHTML\s*=\s*"
+    r"(['\"])(?P<prefix>[^'\"]*)\2\s*\+\s*(?:['\"][\'\"]\s*\+\s*)?"
+    r"\(\s*(['\"])(?P<payload>[^'\"]*)\4\s*\)"
+    r"(?P<subs>(?:\.substring\(\s*\d+\s*\))+)\s*;",
+    re.S,
+)
+_ST_SUB_RE = re.compile(r"\.substring\(\s*(\d+)\s*\)")
+_ST_PATH_RE = re.compile(r"^/(?:e|v)/([A-Za-z0-9]+)/?$")
+_ST_CDN_HOST_RES = [
+    re.compile(p) for p in os.environ.get(
+        "WEBDL_STREAMTAPE_CDN_HOST_RES", r"^[0-9]+\.tapecontent\.net$"
+    ).split(",") if p.strip()]
+_VOE_PATH_RE = re.compile(r"^/e/([a-z0-9]{12})/?$")
+# Hosts alias VOE rotan cada ~24-48h: "*" habilita cualquier host HTTPS público
+# validado contra SSRF; un CSV explícito fija allowlist estricta ("" deshabilita).
+_voe_alias_env = os.environ.get("WEBDL_VOE_ALIAS_HOSTS", "*").strip()
+_VOE_ALIAS_HOSTS = (
+    None if _voe_alias_env == "*"
+    else {h.strip().lower() for h in _voe_alias_env.split(",") if h.strip()}
+)
+_PUBLIC_FQDN_RE = re.compile(
+    r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$"
+)
+_RESERVED_TLDS = frozenset({
+    "local", "localhost", "internal", "lan", "home",
+    "arpa", "example", "invalid", "test",
+})
+_VOE_CDN_HOST_RES = [
+    re.compile(p) for p in os.environ.get(
+        "WEBDL_VOE_CDN_HOST_RES",
+        r"^usercontent-media-cdn-[a-z0-9]+\.latencywriter-uplink\.com$"
+    ).split(",") if p.strip()]
+_VOE_SCRIPT_RE = re.compile(
+    r"<script[^>]*\btype\s*=\s*(['\"])application/json\1[^>]*>(.*?)</script>",
+    re.S)
+_VOE_JUMP_RE = re.compile(
+    r"(?:window\.)?location(?:\.href)?\s*=\s*(['\"])(https://[^'\"]+)\1")
+_VOE_URI_ATTR_RE = re.compile(r"URI\s*=\s*(['\"])(.*?)\1")
+_VOE_MARKERS = ("@$", "^^", "~@", "%?", "*~", "!!", "#&")
+_VOE_MASTER_MAX_BYTES = 256 * 1024
+
+
+def _direct_input_host(link):
+    """Host activo para streaming directo si la URL de entrada es válida; si no, None."""
+    if not isinstance(link, str) or not link:
+        return None
+    try:
+        u = urllib.parse.urlparse(link)
+        if (u.scheme != "https" or u.username or u.password or u.fragment
+                or u.port not in (None, 443)):
+            return None
+        host = (u.hostname or "").lower()
+        if host not in _ACTIVE_DIRECT:
+            return None
+        spec = _DIRECT_HOST_SPEC.get(host)
+        if spec is None or not spec["path_re"].match(u.path):
+            return None
+        if spec["strict_url"] and (_bad_url_chars(link) or u.query):
+            return None
+        return host
+    except Exception:
+        return None
+
+
+def _streamtape_cdn_allowed(url, embed_id):
+    """True solo para el CDN firmado esperado de Streamtape (302 de get_video)."""
+    try:
+        u = urllib.parse.urlparse(url)
+        if (u.scheme != "https" or u.username or u.password or u.fragment
+                or u.port not in (None, 443)):
+            return False
+        host = (u.hostname or "").lower()
+        if not any(r.match(host) for r in _ST_CDN_HOST_RES):
+            return False
+        path = u.path or ""
+    except Exception:
+        return False
+    prefix = f"/radosgw/{embed_id}/"
+    if not path.startswith(prefix) or path == prefix:
+        return False
+    low = path.lower()
+    if (any(ord(c) < 0x20 or c == " " for c in path)
+            or "%2e" in low or "%2f" in low or "%5c" in low or "%20" in low):
+        return False
+    return not any(seg in (".", "..") for seg in path.split("/"))
+
+
+def _extract_streamtape(link, deadline):
+    """Extrae la URL firmada get_video del embed y valida una muestra Range.
+    Devuelve (url, expires_epoch) o None."""
+    try:
+        if _DIRECT_HOST_FAMILY.get(_direct_input_host(link)) != "streamtape":
+            return None
+        u = urllib.parse.urlparse(link)
+        m = _ST_PATH_RE.match(u.path)
+        if not m:
+            return None
+        embed_id = m.group(1)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        status, _h, body = _http_get_bounded(link, min(remaining, 10), DIRECT_EMBED_MAX_BYTES)
+        if status != 200 or len(body) > DIRECT_EMBED_MAX_BYTES:
+            return None
+        html = body.decode("utf-8", "ignore")
+        mm = _ST_EMBED_RE.search(html)
+        if not mm:
+            return None
+        payload = mm.group("payload")
+        for n in _ST_SUB_RE.findall(mm.group("subs")):
+            payload = payload[int(n):]
+        raw = mm.group("prefix") + payload
+        if raw.startswith("//"):
+            raw = "https:" + raw
+        vu = urllib.parse.urlparse(raw)
+        if (vu.scheme != "https"
+                or (vu.hostname or "").lower() not in _STREAMTAPE_HOSTS
+                or vu.username or vu.password or vu.port not in (None, 443)
+                or vu.path != "/get_video"):
+            return None
+        q = urllib.parse.parse_qs(vu.query)
+        vid = (q.get("id") or [""])[0]
+        tok = (q.get("token") or [""])[0]
+        exp_s = (q.get("expires") or [""])[0]
+        if vid != embed_id or not tok or not exp_s.isdigit():
+            return None
+        expires = int(exp_s)
+        if expires <= time.time():
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        status, headers, body = _http_get_bounded(
+            raw, min(remaining, 10), 1024,
+            headers={"Range": "bytes=0-1023"})
+        if status == 302:
+            loc = headers.get("Location") or ""
+            if not _streamtape_cdn_allowed(loc, embed_id):
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            status, headers, body = _http_get_bounded(
+                loc, min(remaining, 10), 1024,
+                headers={"Range": "bytes=0-1023"})
+        crm = re.fullmatch(r"bytes 0-1023/(\d+)",
+                           headers.get("Content-Range") or "")
+        mime = (headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if (status != 206 or len(body) != 1024 or body[4:8] != b"ftyp"
+                or mime != "video/mp4"
+                or not crm or int(crm.group(1)) <= 1023):
+            return None
+        return raw, expires
+    except Exception:
+        return None
+
+
+def _bad_url_chars(text):
+    """True si la URL contiene espacios, controles ASCII, DEL o backslash."""
+    return any(ord(c) < 0x21 or ord(c) == 0x7f or c == "\\" for c in text)
+
+
+def _decode_voe_config(html, video_id):
+    """Config VOE decodificada (dict validado) o None. html: bytes del embed/alias."""
+    if len(html) > DIRECT_EMBED_MAX_BYTES:
+        return None
+    try:
+        text = html.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    m = _VOE_SCRIPT_RE.search(text)
+    if not m:
+        return None
+    try:
+        arr = json.loads(m.group(2))
+    except ValueError:
+        return None
+    if not isinstance(arr, list) or not arr or not isinstance(arr[0], str):
+        return None
+    value = arr[0]
+    if len(value) > DIRECT_EMBED_MAX_BYTES:
+        return None
+    value = codecs.decode(value, "rot_13")
+    for marker in _VOE_MARKERS:
+        value = value.replace(marker, "")
+    try:
+        shifted = base64.b64decode(value, validate=True).decode("utf-8")
+        if len(shifted) > DIRECT_EMBED_MAX_BYTES:
+            return None
+        raw = "".join(chr(ord(c) - 3) for c in shifted)
+        config = json.loads(base64.b64decode(raw[::-1], validate=True))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(config, dict):
+        return None
+    if (config.get("file_code") != video_id
+            or not isinstance(config.get("source"), str)):
+        return None
+    return config
+
+
+def _safe_log_host(raw_url):
+    """Hostname sanitizado para logs (solo [a-z0-9.-], <=128 chars, sin excepciones)."""
+    try:
+        host = (urllib.parse.urlparse(raw_url).hostname or "").lower()
+    except Exception:
+        return "?"
+    clean = re.sub(r"[^a-z0-9.-]", "?", host)[:128]
+    return clean or "?"
+
+
+def _is_public_fqdn(host):
+    """Validación sintáctica pura de FQDN público (sin I/O, sin IPs ni TLDs reservados)."""
+    if not host or len(host) > 253 or not _PUBLIC_FQDN_RE.match(host):
+        return False
+    if host.rsplit(".", 1)[-1] in _RESERVED_TLDS:
+        return False
+    return host not in _VOE_HOSTS
+
+
+def _is_public_host_dns(host):
+    """I/O DNS fail-closed: True solo si TODAS las IPs resueltas son globalmente enrutables."""
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            return False
+        eff = getattr(ip, "ipv4_mapped", None) or ip
+        if not (eff.is_global and not (
+                eff.is_private or eff.is_loopback or eff.is_link_local
+                or eff.is_multicast or eff.is_reserved or eff.is_unspecified)):
+            return False
+    return True
+
+
+def _voe_alias_allowed(url, video_id):
+    """True solo para el alias literal /e/<mismo-id> permitido (puro, sin I/O)."""
+    if not isinstance(url, str) or not url or _bad_url_chars(url):
+        return False
+    try:
+        u = urllib.parse.urlparse(url)
+        if (u.scheme != "https" or u.username or u.password or u.fragment
+                or u.query or u.port not in (None, 443)):
+            return False
+        if u.path not in (f"/e/{video_id}", f"/e/{video_id}/"):
+            return False
+        host = (u.hostname or "").lower()
+        if _VOE_ALIAS_HOSTS is not None:
+            return host in _VOE_ALIAS_HOSTS
+        return _is_public_fqdn(host)
+    except Exception:
+        return False
+
+
+def _voe_js_jump_raw(html):
+    """URL literal única de window.location del embed, o None."""
+    if len(html) > DIRECT_EMBED_MAX_BYTES:
+        return None
+    try:
+        text = html.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    targets = {m.group(2) for m in _VOE_JUMP_RE.finditer(text)}
+    if len(targets) != 1:
+        return None
+    return next(iter(targets))
+
+
+def _voe_js_jump(html, video_id):
+    """URL del salto literal window.location del embed, o None si no hay un único
+    destino idéntico que cumpla la política de alias."""
+    target = _voe_js_jump_raw(html)
+    return target if (target is not None and _voe_alias_allowed(target, video_id)) else None
+
+
+def _voe_source_allowed(url):
+    """True solo para master.m3u8 HTTPS en el CDN firmado observado de VOE."""
+    if not isinstance(url, str) or not url or _bad_url_chars(url):
+        return False
+    try:
+        u = urllib.parse.urlparse(url)
+        if (u.scheme != "https" or u.username or u.password or u.fragment
+                or u.port not in (None, 443)):
+            return False
+        host = (u.hostname or "").lower()
+        if not any(r.match(host) for r in _VOE_CDN_HOST_RES):
+            return False
+        return u.path.endswith("/master.m3u8")
+    except Exception:
+        return False
+
+
+def _voe_media_uri_allowed(uri, source_url, base_host):
+    """True si la URI de playlist resuelve en el mismo host CDN con path .m3u8."""
+    if not uri or _bad_url_chars(uri):
+        return False
+    try:
+        u = urllib.parse.urlparse(urllib.parse.urljoin(source_url, uri))
+        if (u.scheme != "https" or u.username or u.password or u.fragment
+                or u.port not in (None, 443)):
+            return False
+        return (u.hostname or "").lower() == base_host and u.path.endswith(".m3u8")
+    except Exception:
+        return False
+
+
+def _voe_master_valid(body, source_url):
+    """True si el master HLS es válido y todas sus URIs resuelven al mismo CDN."""
+    if len(body) > _VOE_MASTER_MAX_BYTES:
+        return False
+    try:
+        text = body.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return False
+    text = text.lstrip()
+    if not text.startswith("#EXTM3U"):
+        return False
+    base_host = (urllib.parse.urlparse(source_url).hostname or "").lower()
+    pending, found = False, False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            if line.startswith("#EXT-X-STREAM-INF"):
+                pending = True
+            for m in _VOE_URI_ATTR_RE.finditer(line):
+                if not _voe_media_uri_allowed(m.group(2), source_url, base_host):
+                    return False
+            continue
+        if not _voe_media_uri_allowed(line, source_url, base_host):
+            return False
+        if pending:
+            found = True
+            pending = False
+    return found and not pending
+
+
+def _extract_voe(link, deadline):
+    """Extrae la URL master.m3u8 firmada del embed VOE y valida el master.
+    Devuelve (url, None) — expiry no demostrado: éxito sin caché — o None."""
+    try:
+        m = _VOE_PATH_RE.match(urllib.parse.urlparse(link).path)
+        if not m:
+            return None
+        video_id = m.group(1)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            log("voe miss: reason=deadline")
+            return None
+        status, _, body = _http_get_bounded(
+            link, remaining, DIRECT_EMBED_MAX_BYTES)
+        if status != 200:
+            log(f"voe miss: reason=embed_http_{status}")
+            return None
+        config = _decode_voe_config(body, video_id)
+        if config is None:
+            raw_target = _voe_js_jump_raw(body)
+            if raw_target is None:
+                log("voe miss: reason=jump_none")
+                return None
+            if not _voe_alias_allowed(raw_target, video_id):
+                log(f"voe miss: reason=jump_rejected host={_safe_log_host(raw_target)}")
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                log("voe miss: reason=deadline")
+                return None
+            alias_host = (urllib.parse.urlparse(raw_target).hostname or "").lower()
+            if _VOE_ALIAS_HOSTS is None and not _is_public_host_dns(alias_host):
+                log(f"voe miss: reason=dns_rejected host={_safe_log_host(raw_target)}")
+                return None
+            status, _, body = _http_get_bounded(
+                raw_target, remaining, DIRECT_EMBED_MAX_BYTES)
+            if status != 200:
+                log(f"voe miss: reason=alias_http_{status}")
+                return None
+            config = _decode_voe_config(body, video_id)
+            if config is None:
+                log("voe miss: reason=decode_failed")
+                return None
+        source = config["source"]
+        if not _voe_source_allowed(source):
+            log(f"voe miss: reason=source_rejected host={_safe_log_host(source)}")
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            log("voe miss: reason=deadline")
+            return None
+        status, _, master = _http_get_bounded(
+            source, remaining, _VOE_MASTER_MAX_BYTES)
+        if status != 200:
+            log(f"voe miss: reason=master_http_{status}")
+            return None
+        if not _voe_master_valid(master, source):
+            log("voe miss: reason=master_invalid")
+            return None
+        expires = None
+        em = re.search(r"[?&]e=(\d+)", source)
+        if em:
+            expires = time.time() + int(em.group(1))
+        return source, expires
+    except Exception:
+        return None
+
+
+def _env_hosts(name, default):
+    """Conjunto de hosts (lower) desde una lista CSV en env, con default."""
+    return {h.strip().lower() for h in os.environ.get(name, default).split(",")
+            if h.strip()}
+
+
+# Familias de hosters con extractor directo. Los dominios rotan: los hosts de
+# entrada de cada familia se definen por env (defaults = dominios observados).
+_STREAMTAPE_HOSTS = _env_hosts("WEBDL_STREAMTAPE_HOSTS", "streamtape.com")
+_VOE_HOSTS = _env_hosts("WEBDL_VOE_HOSTS", "voe.sx")
+# Spec declarativa por familia: dominios que rota el sitio via env; la forma de
+# URL (path_re / strict_url) es intrinseca del hoster y vive en la spec.
+_DIRECT_FAMILIES = {
+    "streamtape": {
+        "hosts": _STREAMTAPE_HOSTS,
+        "path_re": _ST_PATH_RE,
+        "strict_url": False,
+        "extract": _extract_streamtape,
+    },
+    "voe": {
+        "hosts": _VOE_HOSTS,
+        "path_re": _VOE_PATH_RE,
+        "strict_url": True,
+        "extract": _extract_voe,
+    },
+}
+def _fetch_hls_rewritten(url, max_bytes=_VOE_MASTER_MAX_BYTES, timeout=10):
+    """Descarga un playlist .m3u8 y reescribe sus URIs a absolutas contra su
+    propia URL. Necesario porque algunos clientes resuelven URIs relativas
+    contra la URL pre-redirect de /r/ en vez del destino del 302.
+    Devuelve el cuerpo reescrito o None si no es playlist valida o falla."""
+    if not urllib.parse.urlparse(url).path.lower().endswith(".m3u8"):
+        return None
+    try:
+        status, _, body = _http_get_bounded(url, timeout, max_bytes)
+    except Exception:
+        return None
+    if status != 200:
+        return None
+    text = body.decode("utf-8", "ignore")
+    if not text.startswith("#EXTM3U"):
+        return None
+
+    def _abs_tag(m):
+        return "URI=" + m.group(1) + urllib.parse.urljoin(url, m.group(2)) + m.group(1)
+
+    out = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            out.append(_VOE_URI_ATTR_RE.sub(_abs_tag, line))
+        elif "://" in line:
+            out.append(line)
+        else:
+            out.append(urllib.parse.urljoin(url, line))
+    return ("\n".join(out) + "\n").encode("utf-8")
+
+
+_DIRECT_EXTRACTORS = {
+    h: spec["extract"] for spec in _DIRECT_FAMILIES.values()
+    for h in spec["hosts"]}
+_DIRECT_HOST_SPEC = {
+    h: spec for spec in _DIRECT_FAMILIES.values() for h in spec["hosts"]}
+_DIRECT_HOST_FAMILY = {
+    h: name for name, spec in _DIRECT_FAMILIES.items()
+    for h in spec["hosts"]}
+
+_direct_env = os.environ.get("WEBDL_DIRECT_HOSTERS", "streamtape.com,voe.sx").strip()
+if _direct_env == "*":
+    _ACTIVE_DIRECT = set(_DIRECT_EXTRACTORS)
+else:
+    _ACTIVE_DIRECT = {
+        h.strip().lower() for h in _direct_env.split(",") if h.strip()
+    } & set(_DIRECT_EXTRACTORS)
+
+
+def _try_direct(link):
+    """URL firmada del hoster para streaming directo, o None (fallback TorBox).
+    Extractores devuelven (url, expires_epoch) cacheable o (url, None) sin caché."""
+    host = _direct_input_host(link)
+    if host is None:
+        return None
+    t0 = time.monotonic()
+    deadline = t0 + DIRECT_BUDGET_S
+    try:
+        with _lock:
+            ent = _direct_cache.get(link)
+        if ent and ent["valid_until"] > time.time() + DIRECT_CACHE_MIN_REMAINING_S:
+            log(f"direct resolve host={host} result=cache-hit "
+                f"elapsed_ms={int((time.monotonic() - t0) * 1000)}")
+            return ent["url"]
+        res = _DIRECT_EXTRACTORS[host](link, deadline)
+        if not res:
+            log(f"direct resolve host={host} result=miss "
+                f"elapsed_ms={int((time.monotonic() - t0) * 1000)}")
+            return None
+        url, expires = res
+        if expires is not None:
+            with _lock:
+                _direct_cache[link] = {
+                    "url": url,
+                    "valid_until": min(expires - 300, time.time() + 600),
+                }
+                if len(_direct_cache) > DIRECT_CACHE_MAX:
+                    now = time.time()
+                    for k in [k for k, v in _direct_cache.items()
+                              if v["valid_until"] <= now]:
+                        _direct_cache.pop(k, None)
+                    if len(_direct_cache) > DIRECT_CACHE_MAX:
+                        k = min(_direct_cache,
+                                key=lambda kk: _direct_cache[kk]["valid_until"])
+                        _direct_cache.pop(k, None)
+        log(f"direct resolve host={host} result=ok "
+            f"elapsed_ms={int((time.monotonic() - t0) * 1000)}")
+        return url
+    except Exception as e:
+        log(f"direct resolve host={host} result=miss "
+            f"elapsed_ms={int((time.monotonic() - t0) * 1000)} err={type(e).__name__}")
+        return None
+
+
 def supported_host(url):
     """Only emit hosters TorBox can actually resolve (allowlist, 6h cache)."""
+    if _direct_input_host(url) is not None:
+        return True
     if time.time() - _hosters["ts"] > 21600 or not _hosters["domains"]:
         try:
             data = json.loads(
@@ -1456,6 +2046,17 @@ def build_stream_filename(it, media_type, titles, year):
     return clean_stream_title(f"{canonical} ({year}) {tail}")
 
 
+def _direct_filename(filename, is_direct):
+    """Marca '.direct' antes del ultimo -TAG para que el parser de AIOStreams
+    conserve el release group (toma el ultimo -TOKEN) y el formatter la vea."""
+    if not is_direct:
+        return filename
+    base, sep, tag = filename.rpartition("-")
+    if not sep:
+        return filename + ".direct"
+    return base + ".direct-" + tag
+
+
 def _search_pack_indexer(indexer, titles, media_type, year, errors, net_events=None):
     """Sequentially query titles for a slow/pack indexer, stopping on first match or error."""
     t_mode = "tvsearch" if media_type == "series" else "search"
@@ -1643,7 +2244,8 @@ def streams_for(media_type, req_id):
     for it in found:
         host = host_of(it.get("link", ""))
         size = fmt_size(it.get("size", 0))
-        tag = "📦" if it.get("kind") == "archive" else "🌐"
+        is_direct = _direct_input_host(it.get("link", "")) is not None
+        tag = "📦" if it.get("kind") == "archive" else ("▶" if is_direct else "🌐")
         target_ep = it.get("_target_ep", episode)
         if season is not None and target_ep is not None:
             if not it.get("_ep_mapped") and ep_map and episode in ep_map and paired_total < raw_total:
@@ -1654,7 +2256,7 @@ def streams_for(media_type, req_id):
             ep_ctx = req_id
 
         tier, is_cached = states.get(id(it), (2, False))
-        badge = "[TB+] ⚡" if is_cached else "[TB] ⏳"
+        badge = "[TB+] ⚡" if (is_cached or is_direct) else "[TB] ⏳"
         clean_title = clean_stream_title(it.get("title", ""))
         meta_line = f"{tag}{host}" + (f" • 💾{size}" if size else "") + " • 👤 1"
         streams.append(
@@ -1664,8 +2266,10 @@ def streams_for(media_type, req_id):
                 "url": f"{PUBLIC_BASE}/r/{b64e(it['link'] + '|' + ep_ctx + '|' + req_id)}",
                 "behaviorHints": {
                     "service": "torbox",
-                    "cached": is_cached,
-                    "filename": build_stream_filename(it, media_type, titles, year),
+                    "cached": is_cached or is_direct,
+                    "filename": _direct_filename(
+                        build_stream_filename(it, media_type, titles, year),
+                        is_direct),
                 },
             }
         )
@@ -1948,6 +2552,13 @@ def do_resolve(link, ctx=None):
             link = real
         with _lock:
             entry = _links.get(link) or {}
+    # Direct hoster streaming first (registry); TorBox only as fallback.
+    direct_url = _try_direct(link)
+    if direct_url:
+        with _lock:
+            _failed.pop(orig_link, None)
+            _failed.pop(link, None)
+        return "redirect", direct_url
     # already extracted?
     web_id = entry.get("web_id")
     files = entry.get("files") or ([entry["file"]] if entry.get("file") else [])
@@ -2088,7 +2699,8 @@ def resolve_async(link, ctx=None):
         entry = (_links.get(real) or {}) if real else {}
         web_id = entry.get("web_id")
         files = entry.get("files") or ([entry["file"]] if entry.get("file") else [])
-    if web_id and files:
+    direct_real = _direct_input_host(real) is not None
+    if web_id and files and not direct_real:
         p = os.path.join(extract_dir(web_id), files[0])
         if os.path.exists(p):
             return _pick_extracted(web_id, files, ctx)
@@ -2176,6 +2788,19 @@ class Handler(BaseHTTPRequestHandler):
                 with _lock:
                     _active_req_ids.pop(req_id, None)
                 prefetch_next_episode(req_id)
+                hls = _fetch_hls_rewritten(target)
+                if (hls is None and _direct_input_host(link)
+                        and urllib.parse.urlparse(target).path.lower()
+                        .endswith(".m3u8")):
+                    # Posible URL firmada caduca: evictar caché y re-extraer una vez
+                    with _lock:
+                        _direct_cache.pop(link, None)
+                    fresh = _try_direct(link)
+                    if fresh and fresh != target:
+                        target = fresh
+                        hls = _fetch_hls_rewritten(target)
+                if hls is not None:
+                    return self._send(200, hls, "application/vnd.apple.mpegurl")
                 return self._send(302, b"", "text/plain", {"Location": target})
             if kind == "file":
                 with _lock:
