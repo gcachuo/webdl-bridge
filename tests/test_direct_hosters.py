@@ -23,11 +23,6 @@ from unittest import mock
 
 sys.dont_write_bytecode = True
 
-spec = importlib.util.spec_from_file_location("wdlbridge", SERVER_PATH)
-srv = importlib.util.module_from_spec(spec)
-with mock.patch.dict(os.environ, {"TORBOX_API": "test", "JACKETT_APIKEY": "test", "INDEXERS": "test"}):
-    spec.loader.exec_module(srv)
-
 EMBED_ID = "y06AAQYKDGT1Qyq"
 EMBED_URL = f"https://streamtape.com/e/{EMBED_ID}"
 FUTURE_EXP = 9999999999

@@ -101,3 +101,32 @@ class TestDIPAndIsolation(unittest.TestCase):
         self.addCleanup(b.shutdown)
         a.state.direct_cache["k"] = {"url": "https://x", "valid_until": 9999999999}
         self.assertNotIn("k", b.state.direct_cache)
+
+    def test_resolve_async_timeout_returns_downloading_prefix(self):
+        import threading
+        app = BridgeApp.from_env({"TORBOX_API": "a", "JACKETT_APIKEY": "a", "INDEXERS": "a", "RESOLVE_FAILFAST": "0"})
+        self.addCleanup(app.shutdown)
+        ev = threading.Event()
+        with mock.patch.object(app.resolver, "start_resolve", return_value=ev):
+            kind, target = app.resolver.resolve_async("https://mega.nz/file/abc", "1:1")
+        self.assertIsNone(kind)
+        self.assertTrue(target.startswith("downloading:"), target)
+
+    def test_pick_episode_and_pick_extracted_pack(self):
+        import os, tempfile, shutil
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        app = BridgeApp.from_env({"TORBOX_API": "a", "JACKETT_APIKEY": "a", "INDEXERS": "a", "DATA_DIR": tmp})
+        self.addCleanup(app.shutdown)
+        ed = app.torbox.extract_dir("42")
+        os.makedirs(ed, exist_ok=True)
+        for fn in ("Show.S01E01.mp4", "Show.S01E02.mp4"):
+            with open(os.path.join(ed, fn), "wb") as f:
+                f.write(b"x" * 10)
+        kind, info = app.resolver.pick_extracted("42", ["Show.S01E01.mp4", "Show.S01E02.mp4"], "1:2")
+        self.assertEqual(kind, "file")
+        self.assertEqual(info[1], "Show.S01E02.mp4")
+
+        kind2, err2 = app.resolver.pick_extracted("42", ["Show.S01E01.mp4", "Show.S01E02.mp4"], "1:99")
+        self.assertIsNone(kind2)
+        self.assertEqual(err2, "episode-not-in-pack")

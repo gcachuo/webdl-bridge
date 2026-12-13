@@ -165,10 +165,11 @@ def http_get_noredirect(url, timeout=30, *, ua=DEFAULT_UA):
     req = urllib.request.Request(url, headers={"User-Agent": ua})
     try:
         r = op.open(req, timeout=timeout)
-        return r.status, r.headers, r
+        r.close()
+        return None
     except urllib.error.HTTPError as e:
-        if 300 <= e.code < 400:
-            return e.code, e.headers, None
+        if e.code in (301, 302, 303, 307, 308):
+            return e.headers.get("Location")
         raise
 
 

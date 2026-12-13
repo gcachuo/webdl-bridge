@@ -248,12 +248,7 @@ class TorBoxClient:
             return existing
 
         cdn = self.requestdl_url(web_id, file_id=file_id)
-        _, _, _resp = self.http_get_noredirect(cdn, timeout=20)
-        real = cdn
-        if isinstance(_, int) and 300 <= _ < 400 and _resp is None:
-            pass
-        # Preserve original behavior where http_get_noredirect returned Location or URL
-        real = cdn
+        real = self.http_get_noredirect(cdn, timeout=20) or cdn
         stage_root = None
         dl_dir = out_dir
         extract_target = out_dir

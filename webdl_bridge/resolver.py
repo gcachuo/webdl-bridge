@@ -617,20 +617,24 @@ class StreamResolver:
 
     @staticmethod
     def parse_ep_ctx(ctx):
+        """Parse 'S:E' or 'S:E~paired_ep/paired_total/raw_total' -> (season, ep, paired_info)."""
         if not ctx:
             return None, None, None
-        m = re.match(r"^(\d+):(\d+)(?:~(\d+)/(\d+))?$", ctx)
+        m = re.match(r"^(\d+):(\d+)(?:~(\d+)/(\d+)/(\d+))?$", ctx)
         if not m:
             return None, None, None
-        s, e = int(m.group(1)), int(m.group(2))
-        if m.group(3) and m.group(4):
-            return s, (int(m.group(3)), int(m.group(4))), e
-        return s, None, e
+        ss, ee = int(m.group(1)), int(m.group(2))
+        paired_info = (
+            (int(m.group(3)), int(m.group(4)), int(m.group(5)))
+            if m.group(3)
+            else None
+        )
+        return ss, ee, paired_info
 
     def reconcile_ep_ctx(self, ctx, req_id):
         """Re-compute episode pairing for stale cached /r/ URLs."""
-        season, _, episode = self.parse_ep_ctx(ctx)
-        if season is None or episode is None or not req_id:
+        ss, ee, _ = self.parse_ep_ctx(ctx)
+        if ss is None or ee is None or not req_id:
             return ctx
         parts = req_id.split(":")
         ext_id = ":".join(parts[:2]) if parts[0] == "tmdb" and len(parts) >= 2 else parts[0]
@@ -638,38 +642,33 @@ class StreamResolver:
         tmdb_id = meta.get("tmdb_id")
         if not tmdb_id:
             return ctx
-        eps = self.meta.tmdb_season_episodes(tmdb_id, season)
+        eps = self.meta.tmdb_season_episodes(tmdb_id, ss)
         if not eps:
             return ctx
-        _, paired_total, raw_total = self.meta.build_paired_episode_map(
+        ep_map, paired_total, raw_total = self.meta.build_paired_episode_map(
             eps, (req_id, ext_id, meta.get("imdb_id"))
         )
-        if paired_total > 0 and paired_total < raw_total:
-            return f"{season}:{episode}~{paired_total}/{raw_total}"
-        return f"{season}:{episode}"
+        if ep_map and paired_total < raw_total and ee in ep_map:
+            return f"{ss}:{ee}~{ep_map[ee]}/{paired_total}/{raw_total}"
+        return f"{ss}:{ee}"
 
-    def pick_episode(self, files, season, episode, pairing=None):
-        """Select the file matching S:E from a multi-file pack."""
-        vids = [
-            f
-            for f in files
-            if ext_of(str(f.get("name") or f.get("short_name") or "")) in self.settings.playable
-        ]
-        if not vids:
+    def pick_episode(self, files, ctx):
+        """Choose the extracted file matching ctx (season packs hold all eps)."""
+        ss, ee, _ = self.parse_ep_ctx(ctx)
+        if ss is None or ee is None:
             return None
-        if len(vids) == 1 or episode is None:
-            return max(vids, key=lambda f: f.get("size") or 0)
-        names = [str(f.get("name") or f.get("short_name") or "") for f in vids]
-        target = resolve_target_episode_from_names(
-            names, season, episode, pairing, self.settings.playable, self.settings.archive
-        )
-        for f, fn in zip(vids, names):
-            s, rng = extract_season_ep(fn, self.settings.playable, self.settings.archive)
-            if season is not None and s is not None and s != season:
-                continue
-            if rng is not None and rng[0] <= target <= rng[1]:
-                return f
-        return max(vids, key=lambda f: f.get("size") or 0)
+        pats = [
+            rf"s0*{ss}e0*{ee}(?!\d)",
+            rf"s?0*{ss}x0*{ee}(?!\d)",
+            rf"(?<![a-z0-9])e0*{ee}(?!\d)",
+            rf"^0*{ee}\s*[-_.]",
+            rf"(?<!\d)0*{ee}(?!\d)",
+        ]
+        for pat in pats:
+            for f in files:
+                if re.search(pat, os.path.basename(f).lower()):
+                    return f
+        return None
 
     def do_resolve(self, link, ep_ctx=None):
         orig_link = link
@@ -705,15 +704,7 @@ class StreamResolver:
                     self.state.links[link] = dict(entry, files=files)
                     self.state.save_links()
         if web_id and files:
-            season, pairing, episode = self.parse_ep_ctx(ep_ctx)
-            picked = self.pick_extracted(files, season, episode, pairing)
-            if picked:
-                fpath = os.path.join(self.torbox.extract_dir(web_id), picked)
-                if os.path.exists(fpath):
-                    with self.state.lock:
-                        self.state.failed.pop(orig_link, None)
-                        self.state.failed.pop(link, None)
-                    return "file", (web_id, os.path.basename(picked), fpath, os.path.getsize(fpath))
+            return self.pick_extracted(web_id, files, ep_ctx)
 
         item, web_id = self.torbox.ensure_webdl(link)
         deadline = time.time() + self.settings.bg_resolve_timeout
@@ -723,10 +714,7 @@ class StreamResolver:
             if item and self.torbox.webdl_ready(item):
                 video, archive = self.torbox.classify_files(item)
                 if video:
-                    files = item.get("files") or []
-                    season, pairing, episode = self.parse_ep_ctx(ep_ctx)
-                    chosen = self.pick_episode(files, season, episode, pairing) or video
-                    url = self.torbox.requestdl_url(web_id, file_id=chosen["id"])
+                    url = self.torbox.requestdl_url(web_id, file_id=video["id"])
                     with self.state.lock:
                         self.state.failed.pop(orig_link, None)
                         self.state.failed.pop(link, None)
@@ -749,10 +737,7 @@ class StreamResolver:
                         self.state.save_links()
                         self.state.failed.pop(orig_link, None)
                         self.state.failed.pop(link, None)
-                    season, pairing, episode = self.parse_ep_ctx(ep_ctx)
-                    picked = self.pick_extracted(videos, season, episode, pairing) or videos[0]
-                    fpath = os.path.join(self.torbox.extract_dir(web_id), picked)
-                    return "file", (web_id, os.path.basename(picked), fpath, os.path.getsize(fpath))
+                    return "files", (web_id, videos)
             if item:
                 st = str(item.get("download_state") or item.get("status") or "").lower()
                 if any(w in st for w in ("error", "fail", "dead", "expired")):
@@ -776,21 +761,29 @@ class StreamResolver:
             item = None
         raise TimeoutError(f"webdl {web_id} timed out after {self.settings.bg_resolve_timeout}s")
 
-    def pick_extracted(self, videos, season, episode, pairing=None):
-        if not videos:
-            return None
-        if len(videos) == 1 or episode is None:
-            return videos[0]
-        target = resolve_target_episode_from_names(
-            videos, season, episode, pairing, self.settings.playable, self.settings.archive
-        )
-        for v in videos:
-            s, rng = extract_season_ep(v, self.settings.playable, self.settings.archive)
-            if season is not None and s is not None and s != season:
-                continue
-            if rng is not None and rng[0] <= target <= rng[1]:
-                return v
-        return videos[0]
+    def pick_extracted(self, web_id, videos, ctx):
+        ss, ee, paired_info = self.parse_ep_ctx(ctx)
+        target_ctx = ctx
+        if paired_info and ss is not None and ee is not None:
+            paired_ep, paired_total, raw_total = paired_info
+            max_ep = 0
+            for v in videos:
+                _, rng_v = extract_season_ep({"title": os.path.basename(v)})
+                if rng_v:
+                    max_ep = max(max_ep, rng_v[1])
+            if 0 < max_ep <= paired_total + 1 and max_ep < raw_total * 0.75:
+                target_ctx = re.sub(r":\d+:\d+(?:~.*)?$", f":{ss}:{paired_ep}", ctx)
+
+        picked = self.pick_episode(videos, target_ctx)
+        if not picked:
+            if len(videos) > 1 and re.search(r"(?:^|:)\d+:\d+", ctx or ""):
+                return None, "episode-not-in-pack"
+            picked = max(
+                videos,
+                key=lambda v: os.path.getsize(os.path.join(self.torbox.extract_dir(web_id), v)),
+            )
+        p = os.path.join(self.torbox.extract_dir(web_id), picked)
+        return "file", (web_id, picked, p, os.path.getsize(p))
 
     def start_resolve(self, link, ep_ctx=None):
         """Background worker for link resolution."""
@@ -834,19 +827,18 @@ class StreamResolver:
             wid = entry.get("web_id")
             files = entry.get("files") or ([entry["file"]] if entry.get("file") else [])
             if wid and files:
-                season, pairing, episode = self.parse_ep_ctx(ep_ctx)
-                picked = self.pick_extracted(files, season, episode, pairing)
-                if picked:
-                    fpath = os.path.join(self.torbox.extract_dir(wid), picked)
-                    if os.path.exists(fpath):
-                        return "file", (wid, os.path.basename(picked), fpath, os.path.getsize(fpath))
+                p = os.path.join(self.torbox.extract_dir(wid), files[0])
+                if os.path.exists(p):
+                    return self.pick_extracted(wid, files, ep_ctx)
 
         ev = self.start_resolve(link, ep_ctx)
-        if ev.wait(self.settings.resolve_failfast):
-            if ev.error:
-                return None, ev.error
-            return ev.result or (None, "empty")
-        return "downloading", "Preparando tu video..."
+        if not ev.wait(self.settings.resolve_failfast):
+            return None, "downloading:in-progress"
+        res = ev.result or (None, ev.error or "timeout")
+        if res[0] == "files":
+            web_id, videos = res[1]
+            return self.pick_extracted(web_id, videos, ep_ctx)
+        return res
 
     def jellyfin_playback_watcher(self):
         """Poll Jellyfin /Sessions every JELLYFIN_POLL_INTERVAL seconds to prefetch E+1."""
