@@ -5,4 +5,5 @@ RUN apk add --no-cache aria2 libarchive-tools gcompat libstdc++ 7zip ffmpeg font
  && rm /tmp/unrar.tgz
 WORKDIR /app
 COPY server.py /app/server.py
+COPY webdl_bridge /app/webdl_bridge
 CMD ["python", "/app/server.py"]

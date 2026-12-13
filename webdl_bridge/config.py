@@ -1,0 +1,165 @@
+"""Configuration dataclasses and environment loader (stdlib only, no side effects)."""
+
+from dataclasses import dataclass, field
+import os
+import re
+from typing import Mapping
+
+
+def _env_hosts(environ, name, default):
+    return {
+        h.strip().lower()
+        for h in environ.get(name, default).split(",")
+        if h.strip()
+    }
+
+
+def _env_regexes(environ, name, default):
+    return [
+        re.compile(p)
+        for p in environ.get(name, default).split(",")
+        if p.strip()
+    ]
+
+
+@dataclass
+class Settings:
+    port: int
+    torbox_api: str
+    jackett_url: str
+    jackett_apikey: str
+    indexers: list
+    public_base: str
+    resolve_timeout: int
+    resolve_failfast: int
+    bg_resolve_timeout: int
+    data_dir: str
+    scratch_dir: str
+    scratch_max_bytes: int
+    scratch_min_free_bytes: int
+    torznab_timeout: int
+    stream_ttl: int
+    indexer_fail_threshold: int
+    indexer_cooldown: int
+    torznab_err_ttl: int
+    prefetch: bool
+    prefetch_next: bool
+    aiostreams_url: str
+    meta_upstream: str
+    meta_auto_merge_short: bool
+    meta_merge_short_ids: set
+    meta_no_merge_short_ids: set
+    jellyfin_url: str
+    jellyfin_api_key: str
+    jellyfin_poll_interval: int
+    resolver_hosts: set
+    gate_timeout: int
+    archive_passwords: list
+    extract_ttl: int
+    failed_ttl: int
+    tmdb_api: str
+    ua: str = "webdl-bridge/1.0"
+    playable: tuple = (".mkv", ".mp4", ".avi", ".m4v", ".ts", ".mov", ".wmv", ".webm")
+    archive: tuple = (".rar", ".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".001")
+
+    # Direct hoster streaming settings
+    direct_ua: str = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    direct_budget_s: float = 4.0
+    direct_cache_max: int = 500
+    direct_cache_min_remaining_s: int = 60
+    direct_embed_max_bytes: int = 512 * 1024
+    voe_master_max_bytes: int = 256 * 1024
+    streamtape_hosts: set = field(default_factory=lambda: {"streamtape.com"})
+    streamtape_cdn_host_res: list = field(default_factory=list)
+    voe_hosts: set = field(default_factory=lambda: {"voe.sx"})
+    voe_alias_hosts: object = None  # None = "*" (dynamic with SSRF guard), set = pinned
+    voe_cdn_host_res: list = field(default_factory=list)
+    direct_hosters_raw: str = "streamtape.com,voe.sx"
+    active_direct: set = field(default_factory=set)
+
+    @property
+    def state_file(self):
+        return os.path.join(self.data_dir, "links.json")
+
+
+def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
+    """Build Settings from an explicit mapping or os.environ."""
+    env = os.environ if environ is None else environ
+    resolve_timeout = int(env.get("RESOLVE_TIMEOUT", "300"))
+    st_hosts = _env_hosts(env, "WEBDL_STREAMTAPE_HOSTS", "streamtape.com")
+    st_cdn_res = _env_regexes(
+        env, "WEBDL_STREAMTAPE_CDN_HOST_RES", r"^[0-9]+\.tapecontent\.net$"
+    )
+    voe_hosts = _env_hosts(env, "WEBDL_VOE_HOSTS", "voe.sx")
+    voe_alias_env = env.get("WEBDL_VOE_ALIAS_HOSTS", "*").strip()
+    voe_alias_hosts = (
+        None
+        if voe_alias_env == "*"
+        else {h.strip().lower() for h in voe_alias_env.split(",") if h.strip()}
+    )
+    voe_cdn_res = _env_regexes(
+        env,
+        "WEBDL_VOE_CDN_HOST_RES",
+        r"^usercontent-media-cdn-[a-z0-9]+\.latencywriter-uplink\.com$",
+    )
+    direct_raw = env.get("WEBDL_DIRECT_HOSTERS", "streamtape.com,voe.sx").strip()
+    all_direct = st_hosts | voe_hosts
+    if direct_raw == "*":
+        active_direct = set(all_direct)
+    else:
+        active_direct = {
+            h.strip().lower() for h in direct_raw.split(",") if h.strip()
+        } & all_direct
+
+    return Settings(
+        port=int(env.get("PORT", "4700")),
+        torbox_api=env["TORBOX_API"],
+        jackett_url=env.get("JACKETT_URL", "http://localhost:9118").rstrip("/"),
+        jackett_apikey=env["JACKETT_APIKEY"],
+        indexers=[i.strip() for i in env["INDEXERS"].split(",") if i.strip()],
+        public_base=env.get("PUBLIC_BASE", "http://localhost:4700").rstrip("/"),
+        resolve_timeout=resolve_timeout,
+        resolve_failfast=int(env.get("RESOLVE_FAILFAST", "5")),
+        bg_resolve_timeout=int(
+            env.get("BG_RESOLVE_TIMEOUT", str(max(resolve_timeout, 900)))
+        ),
+        data_dir=env.get("DATA_DIR", "/app/data"),
+        scratch_dir=env.get("SCRATCH_DIR", "").strip(),
+        scratch_max_bytes=int(float(env.get("SCRATCH_MAX_GB", "25")) * (1024 ** 3)),
+        scratch_min_free_bytes=int(
+            float(env.get("SCRATCH_MIN_FREE_GB", "50")) * (1024 ** 3)
+        ),
+        torznab_timeout=int(env.get("TORZNAB_TIMEOUT", "10")),
+        stream_ttl=int(env.get("STREAM_TTL", "900")),
+        indexer_fail_threshold=int(env.get("INDEXER_FAIL_THRESHOLD", "2")),
+        indexer_cooldown=int(env.get("INDEXER_COOLDOWN", "180")),
+        torznab_err_ttl=int(env.get("TORZNAB_ERR_TTL", "60")),
+        prefetch=env.get("PREFETCH", "false").lower() == "true",
+        prefetch_next=env.get("PREFETCH_NEXT", "true").lower() == "true",
+        aiostreams_url=env.get("AIOSTREAMS_URL", "").rstrip("/"),
+        meta_upstream=env.get("META_UPSTREAM", "http://localhost:4000").rstrip("/"),
+        meta_auto_merge_short=env.get("META_AUTO_MERGE_SHORT", "true").lower() == "true",
+        meta_merge_short_ids=_env_hosts(env, "META_MERGE_SHORT_IDS", ""),
+        meta_no_merge_short_ids=_env_hosts(env, "META_NO_MERGE_SHORT_IDS", ""),
+        jellyfin_url=env.get("JELLYFIN_URL", "").rstrip("/"),
+        jellyfin_api_key=env.get("JELLYFIN_API_KEY", "").strip(),
+        jellyfin_poll_interval=int(env.get("JELLYFIN_POLL_INTERVAL", "30")),
+        resolver_hosts=_env_hosts(env, "RESOLVER_HOSTS", ""),
+        gate_timeout=int(env.get("GATE_TIMEOUT", "90")),
+        archive_passwords=[
+            p.strip() for p in env.get("ARCHIVE_PASSWORDS", "").split(",") if p.strip()
+        ],
+        extract_ttl=int(env.get("EXTRACT_TTL", str(30 * 86400))),
+        failed_ttl=int(env.get("FAILED_TTL", "21600")),
+        tmdb_api=env.get("TMDB_API", "").strip(),
+        streamtape_hosts=st_hosts,
+        streamtape_cdn_host_res=st_cdn_res,
+        voe_hosts=voe_hosts,
+        voe_alias_hosts=voe_alias_hosts,
+        voe_cdn_host_res=voe_cdn_res,
+        direct_hosters_raw=direct_raw,
+        active_direct=active_direct,
+    )

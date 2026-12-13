@@ -6,7 +6,7 @@ Guidance for agents working on this repository.
 
 `webdl-bridge` is a single-file Python (stdlib-only) Stremio addon that bridges Jackett torznab **hoster links** (1fichier, Mega, MediaFire, MegaUp, …) into playable streams via the **TorBox web download API**, with server-side `.rar`/`.zip` extraction.
 
-Single source file: `server.py` (~550 lines). No dependencies beyond Python 3.12 stdlib + `bsdtar` (libarchive) in the container.
+Modular package: `server.py` (entrypoint) + `webdl_bridge/` (`config.py`, `http_utils.py`, `state.py`, `direct/`, `meta.py`, `torznab.py`, `torbox.py`, `resolver.py`, `app.py`, `http_server.py`). No dependencies beyond Python 3.12 stdlib + `bsdtar` (libarchive) in the container. Unit tests live in `tests/` (`python3 -m unittest discover -s tests`).
 
 ## Architecture
 
@@ -32,7 +32,7 @@ docker logs -f webdl-bridge
 curl -s http://localhost:4700/healthz
 ```
 
-After editing `server.py`, a recreate is enough (file is bind-mounted read-only in the deploy compose).
+After editing `server.py` or `webdl_bridge/`, a recreate is enough (both are bind-mounted read-only in the deploy compose).
 
 ## Known limits
 
@@ -49,4 +49,4 @@ After editing `server.py`, a recreate is enough (file is bind-mounted read-only 
 
 ## Repo/deploy split
 
-This repo is the standalone distribution. A deployed copy may live in a private infrastructure repo (docker-compose service `webdl-bridge`, bind-mounted `server.py`) — keep `server.py` in sync between both when editing.
+This repo is the single source of truth. The private infrastructure repo (`gelato/docker-compose.yml`) builds from and bind-mounts `server.py` and `webdl_bridge/` directly from this repository — no duplicate copies.

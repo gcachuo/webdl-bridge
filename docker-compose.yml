@@ -8,6 +8,7 @@ services:
       - .env
     volumes:
       - ./server.py:/app/server.py:ro
+      - ./webdl_bridge:/app/webdl_bridge:ro
       - ./data:/app/data
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:4700/healthz"]
