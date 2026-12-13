@@ -130,3 +130,10 @@ class TestDIPAndIsolation(unittest.TestCase):
         kind2, err2 = app.resolver.pick_extracted("42", ["Show.S01E01.mp4", "Show.S01E02.mp4"], "1:99")
         self.assertIsNone(kind2)
         self.assertEqual(err2, "episode-not-in-pack")
+
+    def test_parse_ep_ctx_roundtrip(self):
+        from webdl_bridge.resolver import StreamResolver
+        self.assertEqual(StreamResolver.parse_ep_ctx("tt1234:1:2"), (1, 2, None))
+        self.assertEqual(StreamResolver.parse_ep_ctx("1:2"), (1, 2, None))
+        self.assertEqual(StreamResolver.parse_ep_ctx("tt1234:1:3~2/13/26"), (1, 3, (2, 13, 26)))
+        self.assertEqual(StreamResolver.parse_ep_ctx("1:3~2/13/26"), (1, 3, (2, 13, 26)))

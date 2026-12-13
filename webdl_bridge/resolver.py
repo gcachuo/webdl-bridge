@@ -575,9 +575,10 @@ class StreamResolver:
 
         if season is not None and episode is not None:
             if season_pairing and season_pairing[0]:
-                ep_ctx = f"{season}:{episode}~{season_pairing[1]}/{season_pairing[2]}"
+                paired_ep = season_pairing[0].get(episode, episode)
+                ep_ctx = f"{req_id}~{paired_ep}/{season_pairing[1]}/{season_pairing[2]}"
             else:
-                ep_ctx = f"{season}:{episode}"
+                ep_ctx = req_id
         else:
             ep_ctx = ""
         streams = []
@@ -620,7 +621,7 @@ class StreamResolver:
         """Parse 'S:E' or 'S:E~paired_ep/paired_total/raw_total' -> (season, ep, paired_info)."""
         if not ctx:
             return None, None, None
-        m = re.match(r"^(\d+):(\d+)(?:~(\d+)/(\d+)/(\d+))?$", ctx)
+        m = re.search(r"(?:^|:)(\d+):(\d+)(?:~(\d+)/(\d+)/(\d+))?$", ctx)
         if not m:
             return None, None, None
         ss, ee = int(m.group(1)), int(m.group(2))
