@@ -247,6 +247,93 @@ class MetaClient:
         in_pairs = sum(c for c in counts.values() if 2 <= c <= 3)
         return (in_pairs / len(ordered)) >= 0.65
 
+    def episode_group_spec(self, *ids):
+        groups = self.settings.meta_episode_groups or {}
+        for x in ids:
+            if x:
+                spec = groups.get(str(x).strip().lower())
+                if spec:
+                    return spec
+        return None
+
+    def tmdb_episode_group_seasons(self, group_id, chunk_size=None, id_base=""):
+        """Fetch TMDB Episode Group, pair short segments, and optionally chunk into fixed-size seasons."""
+        api = self.settings.tmdb_api
+        if not (api and group_id):
+            return {}
+        key = (group_id, chunk_size, id_base)
+        now = time.time()
+        with self.state.lock:
+            hit = self.state.ep_group_cache.get(key)
+            if hit and now - hit[0] < 86400:
+                return hit[1]
+        try:
+            eg = json.loads(
+                self.http_get(
+                    f"https://api.themoviedb.org/3/tv/episode_group/{group_id}?api_key={api}&language=es-MX",
+                    timeout=8,
+                )
+            )
+        except Exception as e:
+            self.log(f"tmdb episode_group {group_id} failed: {e}")
+            return {}
+        all_combined = []
+        by_s = {}
+        for g in sorted(eg.get("groups") or [], key=lambda x: x.get("order", 0)):
+            sn = g.get("order") or 0
+            if sn <= 0:
+                continue
+            eps = sorted(g.get("episodes") or [], key=lambda x: x.get("order", 0))
+            groups = group_short_episodes(eps) or [[e] for e in eps]
+            s_list = []
+            for grp in groups:
+                raw_names = [
+                    (x.get("name") or "").strip()
+                    for x in grp
+                    if (x.get("name") or "").strip()
+                    and not _GENERIC_EP_NAME_RE.match((x.get("name") or "").strip())
+                ]
+                name = " / ".join(list(dict.fromkeys(raw_names))) if raw_names else ""
+                ovs = list(dict.fromkeys((x.get("overview") or "").strip() for x in grp if (x.get("overview") or "").strip()))
+                total_rt = sum(parse_runtime_min(x.get("runtime")) or 11 for x in grp)
+                still = grp[0].get("still_path")
+                air = grp[0].get("air_date")
+                item = {
+                    "name": name,
+                    "overview": "\n\n".join(ovs),
+                    "description": "\n\n".join(ovs),
+                    "runtime": f"{total_rt}min",
+                    "firstAired": f"{air}T00:00:00.001Z" if air else None,
+                    "released": f"{air}T00:00:00.000Z" if air else None,
+                    "thumbnail": f"https://image.tmdb.org/t/p/w500{still}" if still else None,
+                }
+                all_combined.append(item)
+                s_list.append(item)
+            by_s[sn] = s_list
+
+        if chunk_size and chunk_size > 0:
+            by_s = {i // chunk_size + 1: all_combined[i:i + chunk_size] for i in range(0, len(all_combined), chunk_size)}
+
+        out = {}
+        for sn, items in by_s.items():
+            out[sn] = []
+            for ep_num, it in enumerate(items, 1):
+                v = dict(it)
+                v["season"] = sn
+                v["episode"] = ep_num
+                v["number"] = ep_num
+                if id_base:
+                    v["id"] = f"{id_base}:{sn}:{ep_num}"
+                if not v["name"]:
+                    v["name"] = f"Episodio {ep_num}"
+                out[sn].append(v)
+
+        with self.state.lock:
+            self.state.ep_group_cache[key] = (now, out)
+            if len(self.state.ep_group_cache) > 100:
+                self.state.ep_group_cache.clear()
+        return out
+
     def cinemeta_season_videos(self, imdb_id):
         """Fetch and cache Cinemeta videos grouped by season (TTL 24h) for missing-episode backfill."""
         if not (imdb_id and str(imdb_id).startswith("tt")):
@@ -298,6 +385,19 @@ class MetaClient:
                 by_season.setdefault(s, []).append((idx, v))
 
         series_ids = (req_id, meta.get("id"), meta.get("imdb_id"))
+        eg_spec = self.episode_group_spec(*series_ids)
+        if eg_spec:
+            id_base = str(meta.get("id") or req_id or meta.get("imdb_id") or "")
+            eg_by_s = self.tmdb_episode_group_seasons(eg_spec[0], eg_spec[1], id_base=id_base)
+            if eg_by_s:
+                s0_vids = [v for v in videos if isinstance(v, dict) and (v.get("season") or 0) == 0]
+                new_vids = list(s0_vids)
+                for sn in sorted(eg_by_s):
+                    new_vids.extend(eg_by_s[sn])
+                meta["videos"] = new_vids
+                self.log(f"sanitized meta {id_base}: episode_group={eg_spec[0]} ({', '.join(f'S{sn}={len(eg_by_s[sn])}' for sn in sorted(eg_by_s))})")
+                return json.dumps(doc, ensure_ascii=False).encode("utf-8")
+
         imdb_id = next(
             (
                 str(x)
@@ -459,7 +559,9 @@ class MetaClient:
             for e in tail:
                 n = e["episode_number"]
                 ep_map[n] = min(paired_total, ep_map.get(n, paired_total))
-        elif 0 < paired_total < raw_total and self.should_merge_short_season(ordered, *series_ids):
+        elif 0 < paired_total < raw_total and (
+            self.episode_group_spec(*series_ids) or self.should_merge_short_season(ordered, *series_ids)
+        ):
             for e in ordered:
                 n = e["episode_number"]
                 ep_map[n] = n if n <= paired_total else min(paired_total, ep_map.get(n, paired_total))

@@ -22,6 +22,24 @@ def _env_regexes(environ, name, default):
     ]
 
 
+def _env_episode_groups(environ, name):
+    out = {}
+    for tok in environ.get(name, "").split(","):
+        tok = tok.strip()
+        if "=" not in tok:
+            continue
+        k, v = tok.split("=", 1)
+        k, v = k.strip().lower(), v.strip()
+        if not k or not v:
+            continue
+        if ":" in v:
+            gid, csz = v.split(":", 1)
+            out[k] = (gid.strip(), int(csz) if csz.strip().isdigit() else None)
+        else:
+            out[k] = (v, None)
+    return out
+
+
 @dataclass
 class Settings:
     port: int
@@ -49,6 +67,7 @@ class Settings:
     meta_auto_merge_short: bool
     meta_merge_short_ids: set
     meta_no_merge_short_ids: set
+    meta_episode_groups: dict
     jellyfin_url: str
     jellyfin_api_key: str
     jellyfin_poll_interval: int
@@ -144,6 +163,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         meta_auto_merge_short=env.get("META_AUTO_MERGE_SHORT", "true").lower() == "true",
         meta_merge_short_ids=_env_hosts(env, "META_MERGE_SHORT_IDS", ""),
         meta_no_merge_short_ids=_env_hosts(env, "META_NO_MERGE_SHORT_IDS", ""),
+        meta_episode_groups=_env_episode_groups(env, "META_EPISODE_GROUPS"),
         jellyfin_url=env.get("JELLYFIN_URL", "").rstrip("/"),
         jellyfin_api_key=env.get("JELLYFIN_API_KEY", "").strip(),
         jellyfin_poll_interval=int(env.get("JELLYFIN_POLL_INTERVAL", "30")),
