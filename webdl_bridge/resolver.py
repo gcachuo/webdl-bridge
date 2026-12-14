@@ -162,6 +162,14 @@ class StreamResolver:
         m = self.meta.cinemeta_meta("series", base_id)
         tmdb_id = m.get("tmdb_id")
         if tmdb_id:
+            eg_spec = self.meta.episode_group_spec(base_id, f"tmdb:{tmdb_id}")
+            if eg_spec:
+                eg_by_s = self.meta.tmdb_episode_group_seasons(eg_spec[0], eg_spec[1])
+                s_eps = eg_by_s.get(s) or []
+                if s_eps:
+                    if e < len(s_eps):
+                        return f"{base_id}:{s}:{e + 1}"
+                    return f"{base_id}:{s + 1}:1" if eg_by_s.get(s + 1) else None
             eps = self.meta.tmdb_season_episodes(tmdb_id, s)
             if eps:
                 series_ids = (req_id, base_id)

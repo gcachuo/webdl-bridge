@@ -31,6 +31,7 @@ class BridgeState:
         self.ph_cache = {}          # (link, is_probe) -> (ts, bucket_key, path)
         self.active_req_ids = {}    # req_id -> link
         self.cm_videos_cache = {}   # imdb_id -> (ts, {season: [video, ...]})
+        self.ep_group_cache = {}    # (group_id, chunk_size, id_base) -> (ts, {season: [video, ...]})
         self.direct_cache = {}      # link -> {"url": str, "valid_until": float}
         self.hosters = {"ts": 0, "domains": set()}
 
