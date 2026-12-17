@@ -50,14 +50,22 @@ class StreamResolver:
         self.http_get = http_get_fn
         self.log = log_fn
 
-    @staticmethod
-    def is_permanent_resolve_error(msg):
+    _PERMANENT_ERROR_MARKERS = (
+        "extraction failed",
+        "gate page format not recognized",
+        "failed to decrypt file attributes",
+        "invalid link or key",
+        "file not found",
+        "no longer available",
+        "missing an 'http://' or 'https://' protocol",
+    )
+
+    @classmethod
+    def is_permanent_resolve_error(cls, msg):
         m = (msg or "").lower()
-        return (
-            "extraction failed" in m
-            or "gate page format not recognized" in m
-            or ("http 4" in m and "429" not in m)
-        )
+        if "http 4" in m and "429" not in m:
+            return True
+        return any(marker in m for marker in cls._PERMANENT_ERROR_MARKERS)
 
     def is_failed(self, link):
         with self.state.lock:
