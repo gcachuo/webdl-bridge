@@ -78,7 +78,7 @@ def norm_title(s):
     return re.sub(r"\s+", " ", s).strip()
 
 
-def item_matches_request(it, media_type, titles, year, playable=(), archive=()):
+def item_matches_request(it, media_type, titles, year, playable=(), archive=(), season=None):
     """Reject torznab items for wrong category, episode packs in movies, wrong year, or wrong title."""
     cats = it.get("cats") or []
     if cats:
@@ -106,8 +106,14 @@ def item_matches_request(it, media_type, titles, year, playable=(), archive=()):
         req_year = int(year)
         if media_type == "movie" and abs(item_year - req_year) > 1:
             return False
-        if media_type == "series" and item_year < req_year - 1:
-            return False
+        if media_type == "series":
+            if item_year < req_year - 1:
+                return False
+            eff_season = (
+                season if season is not None else extract_season_ep(it, playable, archive)[0]
+            )
+            if eff_season == 1 and item_year > req_year + 1:
+                return False
 
     cand = norm_title(cand_raw)
     if not cand:
