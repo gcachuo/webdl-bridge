@@ -23,6 +23,22 @@ _SEASON_PACK_LABEL_RE = re.compile(
     r"[.\s_-]*\btemporadas?\s*:?[.\s,_-]*\d+(?:[.\s,_-]+(?:y\b|&)?[.\s,_-]*\d+)*(?=[.\s_-]|$)",
     re.I,
 )
+_LATIN_RE = re.compile(r"[A-Za-z]")
+
+
+def query_titles(titles):
+    """Filter out non-Latin titles for Torznab queries when at least one Latin title exists."""
+    cleaned = [t.strip() for t in (titles or []) if t and t.strip()]
+    latin = [t for t in cleaned if _LATIN_RE.search(t)]
+    pool = latin if latin else cleaned
+    seen = set()
+    out = []
+    for t in pool:
+        key = t.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(t)
+    return out
 
 
 def is_secondary_volume(name: str) -> bool:
@@ -434,7 +450,7 @@ class TorznabClient:
         t_mode = "tvsearch" if media_type == "series" else "search"
         cache_tag = "tv_pack" if media_type == "series" else "movie_pack"
         items = []
-        for t in titles:
+        for t in query_titles(titles):
             ix_errs = []
             res = self.torznab_items(
                 indexer,

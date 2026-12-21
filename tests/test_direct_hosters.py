@@ -574,7 +574,7 @@ class TestDoResolve(DirectTestBase):
         self.assertIn("api.torbox.app", target)
         self.assertIn("web_id=123", target)
         self.assertIn("file_id=7", target)
-        self.app.torbox.ensure_webdl.assert_called_once_with(EMBED_URL)
+        self.app.torbox.ensure_webdl.assert_called_once_with(EMBED_URL, progress_cb=mock.ANY)
 
     def test_inactive_host_uses_torbox(self):
         link = "https://mega.nz/file/abc123"
@@ -586,7 +586,7 @@ class TestDoResolve(DirectTestBase):
         kind, target = self.app.resolver.do_resolve(link)
         self.assertEqual(kind, "redirect")
         self.assertIn("web_id=55", target)
-        self.app.torbox.ensure_webdl.assert_called_once_with(link)
+        self.app.torbox.ensure_webdl.assert_called_once_with(link, progress_cb=mock.ANY)
 
     def test_gate_uses_real_host_and_preserves_mapping(self):
         gate = "https://gate.example/go/abc"
