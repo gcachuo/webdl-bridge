@@ -84,9 +84,15 @@ def precombined_season_cutoff(ordered):
     return None
 
 
-def split_long_merged_episodes(ordered_vids, season, id_base):
-    """Split multi-part long episodes (e.g. 72min 'I / II / III') into individual episodes
-    and renumber subsequent episodes in the season. Returns new list if changed, else None."""
+def split_long_merged_episodes(ordered_vids, season, id_base, split_double_by_runtime=False):
+    """Split multi-part long episodes (e.g. 72min 'I / II / III', or >=1.60x median runtime
+    when opt-in) into individual episodes and renumber subsequent episodes in the season."""
+    runtimes = sorted(r for r in (parse_runtime_min(v.get("runtime")) for v in ordered_vids) if r > 0)
+    if runtimes:
+        mid = len(runtimes) // 2
+        base_rt = runtimes[mid] if len(runtimes) % 2 else (runtimes[mid - 1] + runtimes[mid]) / 2
+    else:
+        base_rt = 22
     out = []
     changed = False
     ep_num = 1
@@ -94,7 +100,17 @@ def split_long_merged_episodes(ordered_vids, season, id_base):
         rt = parse_runtime_min(v.get("runtime"))
         name = (v.get("name") or "").strip()
         parts = [p.strip() for p in name.split(" / ") if p.strip()] if " / " in name else []
-        if rt >= 45 and len(parts) >= 2 and (rt / len(parts)) >= 18:
+        by_runtime = False
+        if not parts and split_double_by_runtime and base_rt > 0 and rt >= base_rt * 1.60:
+            n_parts = max(2, round(rt / base_rt))
+            parts = [f"{name} (Parte {i})" if name else f"Parte {i}" for i in range(1, n_parts + 1)]
+            by_runtime = True
+        can_split = (
+            (len(parts) >= 2 and (rt / len(parts)) >= base_rt * 0.75)
+            if by_runtime
+            else (rt >= 45 and len(parts) >= 2 and (rt / len(parts)) >= 18)
+        )
+        if can_split:
             changed = True
             part_rt = max(20, round(rt / len(parts)))
             for p_name in parts:
@@ -255,6 +271,17 @@ class MetaClient:
                 if spec:
                     return spec
         return None
+
+    def should_split_double(self, season, *ids):
+        rules = self.settings.meta_split_double_ids or {}
+        for x in ids:
+            if not x:
+                continue
+            key = str(x).strip().lower()
+            if key in rules:
+                seasons = rules[key]
+                return seasons is None or season in seasons
+        return False
 
     def tmdb_episode_group_seasons(self, group_id, chunk_size=None, id_base=""):
         """Fetch TMDB Episode Group, pair short segments, and optionally chunk into fixed-size seasons."""
@@ -480,7 +507,12 @@ class MetaClient:
                     if first_id.count(":") >= 2
                     else (meta.get("id") or req_id or "")
                 )
-                split_vids = split_long_merged_episodes(ordered_vids, s, id_base)
+                split_vids = split_long_merged_episodes(
+                    ordered_vids,
+                    s,
+                    id_base,
+                    split_double_by_runtime=self.should_split_double(s, *series_ids),
+                )
                 cur_vids = split_vids or ordered_vids
                 cur_nums = [v.get("episode") or v.get("number") or 0 for v in cur_vids]
                 if (
