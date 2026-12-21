@@ -141,6 +141,24 @@ def make_handler(app):
                         "text/plain",
                         {"Retry-After": "10", "Cache-Control": "no-store"},
                     )
+                fb_kind, fb_target = app.resolver.resolve_fallback(link, ctx or None, req_id)
+                if fb_kind == "redirect":
+                    with app.state.lock:
+                        app.state.active_req_ids.pop(req_id, None)
+                    return self._send(302, b"", "text/plain", {"Location": fb_target})
+                if fb_kind == "file":
+                    with app.state.lock:
+                        app.state.active_req_ids.pop(req_id, None)
+                    web_id, fn, fpath, size = fb_target
+                    return self._serve_file(web_id, fpath, fn, size)
+                if isinstance(fb_target, str) and fb_target.startswith("downloading:"):
+                    ua = (self.headers.get("User-Agent") or "").lower()
+                    is_probe = "lavf" in ua or "ffprobe" in ua or "ffmpeg" in ua
+                    ph = app.resolver.render_placeholder(
+                        link, fb_target.split(":", 1)[1], is_probe=is_probe
+                    )
+                    if ph:
+                        return self._serve_placeholder(ph)
                 with app.state.lock:
                     app.state.active_req_ids.pop(req_id, None)
                 return self._send(502, f"resolve failed: {target}".encode(), "text/plain")

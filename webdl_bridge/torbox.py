@@ -17,6 +17,7 @@ from webdl_bridge.http_utils import (
     http_get,
     http_get_noredirect,
     http_post_form,
+    http_post_json,
     log,
 )
 
@@ -32,6 +33,7 @@ class TorBoxClient:
         *,
         http_get_fn=http_get,
         http_post_form_fn=http_post_form,
+        http_post_json_fn=http_post_json,
         http_get_noredirect_fn=http_get_noredirect,
         log_fn=log,
     ):
@@ -40,6 +42,7 @@ class TorBoxClient:
         self.direct = direct
         self.http_get = http_get_fn
         self.http_post_form = http_post_form_fn
+        self.http_post_json = http_post_json_fn
         self.http_get_noredirect = http_get_noredirect_fn
         self.log = log_fn
 
@@ -405,6 +408,63 @@ class TorBoxClient:
             if stage_root and os.path.exists(stage_root):
                 shutil.rmtree(stage_root, ignore_errors=True)
 
+    @staticmethod
+    def is_stalled_active(item):
+        if not item or not item.get("active") or item.get("download_finished"):
+            return False
+        state = str(item.get("download_state") or item.get("status") or "").lower()
+        return any(k in state for k in ("stalled", "checking", "queued", "failed", "error"))
+
+    def evict_stalled_downloads(self, max_evict=1):
+        """Inspect active webdls/torrents and delete up to max_evict stalled slots."""
+        auth = {"Authorization": f"Bearer {self.settings.torbox_api}"}
+        targets = (
+            (
+                "webdl",
+                "https://api.torbox.app/v1/api/webdl/mylist",
+                "https://api.torbox.app/v1/api/webdl/controlwebdownload",
+                "webdl_id",
+            ),
+            (
+                "torrent",
+                "https://api.torbox.app/v1/api/torrents/mylist",
+                "https://api.torbox.app/v1/api/torrents/controltorrent",
+                "torrent_id",
+            ),
+        )
+        evicted = 0
+        for kind, list_url, ctrl_url, id_field in targets:
+            if evicted >= max_evict:
+                break
+            try:
+                data = json.loads(self.http_get(list_url, timeout=15, headers=auth))
+                items = data.get("data") or []
+                if not isinstance(items, list):
+                    continue
+                for it in items:
+                    if evicted >= max_evict:
+                        break
+                    if not self.is_stalled_active(it):
+                        continue
+                    wid = it.get("id")
+                    if wid is None:
+                        continue
+                    code, _ = self.http_post_json(
+                        ctrl_url,
+                        {id_field: wid, "operation": "delete"},
+                        timeout=15,
+                        headers=auth,
+                    )
+                    if code < 400:
+                        evicted += 1
+                        self.log(
+                            f"torbox evicted stalled {kind} id={wid} "
+                            f"state={it.get('download_state')}"
+                        )
+            except Exception as e:
+                self.log(f"torbox evict_stalled ({kind}) failed: {e}")
+        return evicted
+
     def ensure_webdl(
         self,
         link,
@@ -432,9 +492,10 @@ class TorBoxClient:
             except RuntimeError as e:
                 msg = str(e)
                 if "HTTP 429" in msg and "ACTIVE_LIMIT" in msg and attempt < max_retries:
-                    delay = retry_delays[min(attempt, len(retry_delays) - 1)]
+                    evicted = self.evict_stalled_downloads(max_evict=1)
+                    delay = 1 if evicted > 0 else retry_delays[min(attempt, len(retry_delays) - 1)]
                     self.log(
-                        f"torbox ACTIVE_LIMIT for {link[:80]}, retrying in {delay}s "
+                        f"torbox ACTIVE_LIMIT for {link[:80]}, evicted={evicted}, retrying in {delay}s "
                         f"({attempt + 1}/{max_retries})"
                     )
                     if progress_cb:

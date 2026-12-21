@@ -1,6 +1,7 @@
 """Shared HTTP, URL validation, encoding, formatting, and deadline helpers."""
 
 import base64
+import json
 import os
 import re
 import time
@@ -178,6 +179,23 @@ def http_post_form(url, form, timeout=30, headers=None, *, ua=DEFAULT_UA):
     hdrs = {
         "User-Agent": ua,
         "Content-Type": "application/x-www-form-urlencoded",
+        **(headers or {}),
+    }
+    req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        body = e.read()
+        log(f"HTTP {e.code} POST {url}: {body[:200]}")
+        return e.code, body
+
+
+def http_post_json(url, payload, timeout=30, headers=None, *, ua=DEFAULT_UA):
+    data = json.dumps(payload).encode()
+    hdrs = {
+        "User-Agent": ua,
+        "Content-Type": "application/json",
         **(headers or {}),
     }
     req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
