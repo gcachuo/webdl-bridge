@@ -923,7 +923,7 @@ class StreamResolver:
 
         ev = self.start_resolve(link, ep_ctx)
         if not ev.wait(self.settings.resolve_failfast):
-            return None, "downloading:in-progress"
+            return None, "downloading:Preparando tu video..."
         res = ev.result or (None, ev.error or "timeout")
         if res[0] == "files":
             web_id, videos = res[1]
