@@ -564,7 +564,13 @@ class StreamResolver:
                 it
                 for it in dedup
                 if item_matches_request(
-                    it, media_type, titles, year, self.settings.playable, self.settings.archive
+                    it,
+                    media_type,
+                    titles,
+                    year,
+                    self.settings.playable,
+                    self.settings.archive,
+                    season=season,
                 )
             ]
             if len(matched) < len(dedup):

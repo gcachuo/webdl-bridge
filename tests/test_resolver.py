@@ -369,6 +369,47 @@ class TestStreamResolver(unittest.TestCase):
         self.assertEqual(seen, [("movie", "tt0133093", "http://localhost:4000/stremio/p1/tok")])
         self.assertEqual(out, [{"url": "https://comet.example/resolve/matrix.mkv"}])
 
+    def test_item_matches_request_rejects_remake_years_for_season_1(self):
+        from webdl_bridge.torznab import item_matches_request
+
+        titles = ["The Office", "La Oficina"]
+        self.assertFalse(
+            item_matches_request(
+                {"title": "La oficina (2026) S01E01 1080p Latino", "link": "https://x/a", "cats": ["5000"]},
+                "series",
+                titles,
+                "2005",
+                season=1,
+            )
+        )
+        self.assertFalse(
+            item_matches_request(
+                {"title": "La oficina (2024) S01E01 1080p Latino", "link": "https://x/b", "cats": ["5000"]},
+                "series",
+                titles,
+                "2005",
+                season=1,
+            )
+        )
+        self.assertTrue(
+            item_matches_request(
+                {"title": "La Oficina (2005) S01E01 1080p Latino", "link": "https://x/c", "cats": ["5000"]},
+                "series",
+                titles,
+                "2005",
+                season=1,
+            )
+        )
+        self.assertTrue(
+            item_matches_request(
+                {"title": "The Office (2013) S09E01 1080p Latino", "link": "https://x/d", "cats": ["5000"]},
+                "series",
+                titles,
+                "2005",
+                season=9,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
