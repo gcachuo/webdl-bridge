@@ -157,6 +157,181 @@ class TestStreamResolver(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertEqual(sleeps, [5, 10])
 
+    def test_is_stalled_active(self):
+        self.assertTrue(
+            TorBoxClient.is_stalled_active(
+                {"active": True, "download_finished": False, "download_state": "stalled (no seeds)"}
+            )
+        )
+        self.assertTrue(
+            TorBoxClient.is_stalled_active(
+                {"active": True, "download_finished": False, "download_state": "checking"}
+            )
+        )
+        self.assertTrue(
+            TorBoxClient.is_stalled_active(
+                {"active": True, "download_finished": False, "download_state": "queued"}
+            )
+        )
+        self.assertFalse(
+            TorBoxClient.is_stalled_active(
+                {"active": True, "download_finished": False, "download_state": "downloading"}
+            )
+        )
+        self.assertFalse(
+            TorBoxClient.is_stalled_active(
+                {"active": False, "download_finished": False, "download_state": "failed"}
+            )
+        )
+        self.assertFalse(
+            TorBoxClient.is_stalled_active(
+                {"active": True, "download_finished": True, "download_state": "stalled"}
+            )
+        )
+
+    def test_evict_stalled_downloads_only_evicts_stalled_active(self):
+        import json as _json
+
+        settings = load_settings(
+            {"TORBOX_API": "tb", "JACKETT_APIKEY": "jk", "INDEXERS": "ix1"}
+        )
+        state = BridgeState(settings)
+        deleted = []
+
+        def fake_get(url, **_kw):
+            if "webdl/mylist" in url:
+                return _json.dumps(
+                    {
+                        "data": [
+                            {"id": 1, "active": False, "download_finished": False, "download_state": "failed"},
+                            {"id": 2, "active": True, "download_finished": False, "download_state": "downloading"},
+                            {"id": 3, "active": True, "download_finished": False, "download_state": "stalled"},
+                        ]
+                    }
+                ).encode()
+            return _json.dumps({"data": []}).encode()
+
+        def fake_post_json(url, payload, **_kw):
+            deleted.append((url, payload))
+            return 200, b'{"success":true}'
+
+        client = TorBoxClient(
+            settings,
+            state,
+            _StubDirect(),
+            http_get_fn=fake_get,
+            http_post_json_fn=fake_post_json,
+            log_fn=lambda _m: None,
+        )
+        evicted = client.evict_stalled_downloads(max_evict=1)
+        self.assertEqual(evicted, 1)
+        self.assertEqual(len(deleted), 1)
+        self.assertIn("controlwebdownload", deleted[0][0])
+        self.assertEqual(deleted[0][1], {"webdl_id": 3, "operation": "delete"})
+
+    def test_ensure_webdl_uses_short_sleep_after_evicting_stalled(self):
+        settings = load_settings(
+            {"TORBOX_API": "tb", "JACKETT_APIKEY": "jk", "INDEXERS": "ix1"}
+        )
+        state = BridgeState(settings)
+        state.save_links = lambda: None
+        client = TorBoxClient(settings, state, _StubDirect(), log_fn=lambda _m: None)
+        client.evict_stalled_downloads = lambda max_evict=1: 1
+        calls = []
+        sleeps = []
+
+        def fake_create(_link):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError('HTTP 429: {"success":false,"error":"ACTIVE_LIMIT"}')
+            return {"success": True, "data": {"webdownload_id": 99}}
+
+        client.create_webdl = fake_create
+        _, web_id = client.ensure_webdl("https://example.com/file", sleep_fn=sleeps.append)
+        self.assertEqual(web_id, 99)
+        self.assertEqual(sleeps, [1])
+
+    def test_resolve_fallback_mirror_then_aiostreams_non_bridge(self):
+        from webdl_bridge.http_utils import b64e
+
+        settings = load_settings(
+            {
+                "TORBOX_API": "tb",
+                "JACKETT_APIKEY": "jk",
+                "INDEXERS": "ix1",
+                "AIOSTREAMS_URL": "http://localhost:4000/stremio/u/t",
+            }
+        )
+        state = BridgeState(settings)
+        resolver = StreamResolver(settings, state, _StubDirect(), None, None, _StubTorbox(), log_fn=lambda _m: None)
+
+        dead = "https://voe.sx/e/dead"
+        alive = "https://streamtape.com/e/alive"
+        resolver.streams_for = lambda _mt, _rid: [
+            {"url": f"http://localhost:4001/bridge/r/{b64e(dead + '|tt0121220:1:1|tt0121220:1:1')}"},
+            {"url": f"http://localhost:4001/bridge/r/{b64e(alive + '|tt0121220:1:1|tt0121220:1:1')}"},
+        ]
+        resolver.resolve_async = lambda link, _ctx: (
+            ("redirect", "https://cdn.example/alive.mp4") if link == alive else (None, "error")
+        )
+        kind, target = resolver.resolve_fallback(dead, "tt0121220:1:1", "tt0121220:1:1")
+        self.assertEqual((kind, target), ("redirect", "https://cdn.example/alive.mp4"))
+
+        # When all bridge mirrors fail, fall back to first non-bridge AIOStreams stream
+        resolver.streams_for = lambda _mt, _rid: []
+        resolver.fetch_aiostreams_streams = lambda _mt, _rid, **_kw: [
+            {"url": f"http://localhost:4001/bridge/r/{b64e(dead + '|tt0121220:1:1|tt0121220:1:1')}"},
+            {"url": "https://comet.example/resolve/video.mkv"},
+        ]
+        kind, target = resolver.resolve_fallback(dead, "tt0121220:1:1", "tt0121220:1:1")
+        self.assertEqual((kind, target), ("redirect", "https://comet.example/resolve/video.mkv"))
+
+    def test_resolve_fallback_uses_aiostreams_fallback_url(self):
+        settings = load_settings(
+            {
+                "TORBOX_API": "tb",
+                "JACKETT_APIKEY": "jk",
+                "INDEXERS": "ix1",
+                "AIOSTREAMS_URL": "http://localhost:4000/stremio/main/tok",
+                "AIOSTREAMS_FALLBACK_URL": "http://localhost:4000/stremio/nobridge/tok",
+            }
+        )
+        state = BridgeState(settings)
+        resolver = StreamResolver(settings, state, _StubDirect(), None, None, _StubTorbox(), log_fn=lambda _m: None)
+        resolver.streams_for = lambda _mt, _rid: []
+        seen_urls = []
+
+        def fake_fetch(_mt, _rid, *, base_url=None):
+            seen_urls.append(base_url)
+            return [{"url": "https://comet.example/resolve/fallback.mkv"}]
+
+        resolver.fetch_aiostreams_streams = fake_fetch
+        kind, target = resolver.resolve_fallback("https://voe.sx/e/dead", "tt0121220:1:1", "tt0121220:1:1")
+        self.assertEqual(seen_urls, ["http://localhost:4000/stremio/nobridge/tok"])
+        self.assertEqual((kind, target), ("redirect", "https://comet.example/resolve/fallback.mkv"))
+
+    def test_ensure_webdl_rate_limit_exceeded_activates_cooldown(self):
+        settings = load_settings(
+            {"TORBOX_API": "tb", "JACKETT_APIKEY": "jk", "INDEXERS": "ix1"}
+        )
+        state = BridgeState(settings)
+        client = TorBoxClient(
+            settings, state, _StubDirect(), log_fn=lambda _m: None, rate_limit_cooldown=60
+        )
+        calls = []
+
+        def fake_create(_link):
+            calls.append(1)
+            raise RuntimeError('HTTP 429: {"success":false,"error":"RATE_LIMIT_EXCEEDED"}')
+
+        client.create_webdl = fake_create
+        with self.assertRaises(RuntimeError):
+            client.ensure_webdl("https://example.com/1")
+        with self.assertRaises(RuntimeError) as ctx:
+            client.ensure_webdl("https://example.com/2")
+        self.assertIn("cooldown active", str(ctx.exception))
+        self.assertEqual(len(calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
