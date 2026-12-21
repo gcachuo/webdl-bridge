@@ -23,6 +23,7 @@ from webdl_bridge.torznab import (
     extract_season_ep,
     filter_series_items,
     item_matches_request,
+    query_titles,
 )
 
 
@@ -462,7 +463,7 @@ class StreamResolver:
                         )
                     )
                     continue
-                for t in titles:
+                for t in query_titles(titles):
                     params = {"t": t_mode, "q": t, "limit": 500}
                     ck = (ix, media_type, t.lower(), None, None)
                     if media_type == "series" and season is not None:
@@ -723,7 +724,9 @@ class StreamResolver:
         if web_id and files:
             return self.pick_extracted(web_id, files, ep_ctx)
 
-        item, web_id = self.torbox.ensure_webdl(link)
+        item, web_id = self.torbox.ensure_webdl(
+            link, progress_cb=lambda ph, pc: self.set_progress(orig_link, ph, pc)
+        )
         deadline = time.time() + self.settings.bg_resolve_timeout
         while time.time() < deadline:
             if not item:

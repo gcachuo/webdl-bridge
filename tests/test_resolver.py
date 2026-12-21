@@ -5,6 +5,8 @@ import unittest
 from webdl_bridge.config import load_settings
 from webdl_bridge.resolver import StreamResolver
 from webdl_bridge.state import BridgeState
+from webdl_bridge.torbox import TorBoxClient
+from webdl_bridge.torznab import query_titles
 
 
 class _StubDirect:
@@ -69,6 +71,91 @@ class TestStreamResolver(unittest.TestCase):
             key=lambda it: (resolver.item_ready_state(it)[0], not it.get("_season_matched", False)),
         )
         self.assertEqual([it["link"] for it in ranked], [mediafire["link"], mega["link"]])
+
+    def test_query_titles_filters_non_latin_and_deduplicates(self):
+        self.assertEqual(
+            query_titles(["ドラゴンボールゼット", "Dragon Ball Z"]),
+            ["Dragon Ball Z"],
+        )
+        self.assertEqual(
+            query_titles(["The Office", "the office", "  The Office  "]),
+            ["The Office"],
+        )
+        self.assertEqual(
+            query_titles(["ドラゴンボールゼット"]),
+            ["ドラゴンボールゼット"],
+        )
+
+    def test_ensure_webdl_retries_active_limit_then_succeeds(self):
+        settings = load_settings(
+            {"TORBOX_API": "tb", "JACKETT_APIKEY": "jk", "INDEXERS": "ix1"}
+        )
+        state = BridgeState(settings)
+        state.save_links = lambda: None
+        client = TorBoxClient(settings, state, _StubDirect(), log_fn=lambda _m: None)
+        calls = []
+        sleeps = []
+        progress = []
+
+        def fake_create(_link):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError('HTTP 429: {"success":false,"error":"ACTIVE_LIMIT"}')
+            return {"success": True, "data": {"webdownload_id": 42}}
+
+        client.create_webdl = fake_create
+        item, web_id = client.ensure_webdl(
+            "https://example.com/file",
+            progress_cb=lambda ph, pc: progress.append((ph, pc)),
+            sleep_fn=sleeps.append,
+        )
+        self.assertIsNone(item)
+        self.assertEqual(web_id, 42)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(sleeps, [5])
+        self.assertEqual(progress, [("Servidor ocupado, reintentando...", None)])
+
+    def test_ensure_webdl_does_not_retry_other_errors(self):
+        settings = load_settings(
+            {"TORBOX_API": "tb", "JACKETT_APIKEY": "jk", "INDEXERS": "ix1"}
+        )
+        state = BridgeState(settings)
+        client = TorBoxClient(settings, state, _StubDirect(), log_fn=lambda _m: None)
+        sleeps = []
+
+        for err in ("HTTP 404: Not Found", "HTTP 500: Internal Server Error"):
+            calls = []
+
+            def fake_create(_link, msg=err):
+                calls.append(1)
+                raise RuntimeError(msg)
+
+            client.create_webdl = fake_create
+            with self.assertRaises(RuntimeError):
+                client.ensure_webdl("https://example.com/file", sleep_fn=sleeps.append)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(sleeps, [])
+
+    def test_ensure_webdl_reraises_after_max_retries(self):
+        settings = load_settings(
+            {"TORBOX_API": "tb", "JACKETT_APIKEY": "jk", "INDEXERS": "ix1"}
+        )
+        state = BridgeState(settings)
+        client = TorBoxClient(settings, state, _StubDirect(), log_fn=lambda _m: None)
+        calls = []
+        sleeps = []
+
+        def fake_create(_link):
+            calls.append(1)
+            raise RuntimeError('HTTP 429: {"success":false,"error":"ACTIVE_LIMIT"}')
+
+        client.create_webdl = fake_create
+        with self.assertRaises(RuntimeError):
+            client.ensure_webdl(
+                "https://example.com/file", max_retries=2, retry_delays=(5, 10), sleep_fn=sleeps.append
+            )
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sleeps, [5, 10])
 
 
 if __name__ == "__main__":

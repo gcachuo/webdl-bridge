@@ -405,7 +405,14 @@ class TorBoxClient:
             if stage_root and os.path.exists(stage_root):
                 shutil.rmtree(stage_root, ignore_errors=True)
 
-    def ensure_webdl(self, link):
+    def ensure_webdl(
+        self,
+        link,
+        progress_cb=None,
+        max_retries=2,
+        retry_delays=(5, 10),
+        sleep_fn=time.sleep,
+    ):
         """Return (item, web_id); creates the webdl on TorBox if needed."""
         with self.state.lock:
             web_id = (self.state.links.get(link) or {}).get("web_id")
@@ -416,8 +423,25 @@ class TorBoxClient:
                     return item, web_id
             except Exception:
                 pass
-        self.log(f"creating webdl for {link[:80]}")
-        res = self.create_webdl(link)
+        res = None
+        for attempt in range(max_retries + 1):
+            self.log(f"creating webdl for {link[:80]}")
+            try:
+                res = self.create_webdl(link)
+                break
+            except RuntimeError as e:
+                msg = str(e)
+                if "HTTP 429" in msg and "ACTIVE_LIMIT" in msg and attempt < max_retries:
+                    delay = retry_delays[min(attempt, len(retry_delays) - 1)]
+                    self.log(
+                        f"torbox ACTIVE_LIMIT for {link[:80]}, retrying in {delay}s "
+                        f"({attempt + 1}/{max_retries})"
+                    )
+                    if progress_cb:
+                        progress_cb("Servidor ocupado, reintentando...", None)
+                    sleep_fn(delay)
+                    continue
+                raise
         web_id = (res.get("data") or {}).get("webdownload_id")
         if not web_id:
             raise RuntimeError(res.get("detail") or res.get("error") or "rejected")

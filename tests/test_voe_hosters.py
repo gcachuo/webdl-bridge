@@ -516,7 +516,7 @@ class TestVoeCacheAndIntegration(VoeTestBase):
         kind, target = self.app.resolver.do_resolve(VOE_EMBED)
         self.assertEqual(kind, "redirect")
         self.assertIn("web_id=77", target)
-        self.app.torbox.ensure_webdl.assert_called_once_with(VOE_EMBED)
+        self.app.torbox.ensure_webdl.assert_called_once_with(VOE_EMBED, progress_cb=mock.ANY)
 
     def test_resolve_async_voe_skips_local_fastpath(self):
         tmp = tempfile.mkdtemp()
