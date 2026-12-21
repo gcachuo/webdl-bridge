@@ -85,7 +85,7 @@ def precombined_season_cutoff(ordered):
 
 
 def split_long_merged_episodes(ordered_vids, season, id_base, split_double_by_runtime=False):
-    """Split multi-part long episodes (e.g. 72min 'I / II / III', or >=1.65x median runtime
+    """Split multi-part long episodes (e.g. 72min 'I / II / III', or >=1.60x median runtime
     when opt-in) into individual episodes and renumber subsequent episodes in the season."""
     runtimes = sorted(r for r in (parse_runtime_min(v.get("runtime")) for v in ordered_vids) if r > 0)
     if runtimes:
@@ -101,7 +101,7 @@ def split_long_merged_episodes(ordered_vids, season, id_base, split_double_by_ru
         name = (v.get("name") or "").strip()
         parts = [p.strip() for p in name.split(" / ") if p.strip()] if " / " in name else []
         by_runtime = False
-        if not parts and split_double_by_runtime and base_rt > 0 and rt >= base_rt * 1.65:
+        if not parts and split_double_by_runtime and base_rt > 0 and rt >= base_rt * 1.60:
             n_parts = max(2, round(rt / base_rt))
             parts = [f"{name} (Parte {i})" if name else f"Parte {i}" for i in range(1, n_parts + 1)]
             by_runtime = True

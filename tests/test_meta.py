@@ -127,10 +127,10 @@ class TestSplitDoubleEpisodes(unittest.TestCase):
         self.assertEqual(out[24]["name"], "The Job (Parte 2)")
 
     def test_split_double_relative_median_threshold(self):
-        # S07-like sitcom (median 22m): 37m splits into 2, 31m extended does NOT
+        # S07-like sitcom (median 23m in upstream): 37m splits into 2, 31m extended does NOT
         sitcom = [
             {"id": f"tt0386676:7:{i}", "season": 7, "episode": i, "number": i, "name": f"Ep {i}",
-             "runtime": "37min" if i == 2 else ("31min" if i == 3 else "22min")}
+             "runtime": "37min" if i == 2 else ("31min" if i == 3 else "23min")}
             for i in range(1, 8)
         ]
         out = split_long_merged_episodes(sitcom, 7, "tt0386676", split_double_by_runtime=True)
