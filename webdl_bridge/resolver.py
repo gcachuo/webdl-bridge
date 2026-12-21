@@ -684,6 +684,16 @@ class StreamResolver:
                     },
                 }
             )
+        if not streams and self.settings.aiostreams_fallback_url:
+            fb = (
+                self.fetch_aiostreams_streams(
+                    media_type, req_id, base_url=self.settings.aiostreams_fallback_url
+                )
+                or []
+            )
+            fb = [st for st in fb if self.extract_bridge_link(st) is None]
+            self.log(f"streams_for empty fallback for {media_type}/{req_id}: {len(fb)} stream(s)")
+            return fb
         return streams
 
     @staticmethod
