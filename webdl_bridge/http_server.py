@@ -94,11 +94,15 @@ def make_handler(app):
                 except Exception:
                     return self._send(400, b"bad link", "text/plain")
                 ctx = app.resolver.reconcile_ep_ctx(ctx, req_id)
-                log(f"resolve {link[:80]}")
-                (kind, target) = app.resolver.resolve_async(link, ctx or None) or (
-                    None,
-                    "error",
-                )
+                if app.resolver.is_failed(link):
+                    log(f"fast-skip failed link {link[:80]}")
+                    (kind, target) = (None, "permanently failed")
+                else:
+                    log(f"resolve {link[:80]}")
+                    (kind, target) = app.resolver.resolve_async(link, ctx or None) or (
+                        None,
+                        "error",
+                    )
                 if kind == "redirect":
                     with app.state.lock:
                         app.state.active_req_ids.pop(req_id, None)
