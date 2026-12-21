@@ -240,8 +240,12 @@ class StreamResolver:
     def fetch_ranked_next_streams(self, next_id):
         return self.fetch_aiostreams_streams("series", next_id)
 
+    @staticmethod
+    def _is_instant_stream(st):
+        return "[TB+] ⚡" in ((st or {}).get("name") or "")
+
     def resolve_fallback(self, failed_link, ep_ctx, req_id, max_mirrors=2):
-        """Try next alive webdl-bridge mirror, then first non-bridge AIOStreams stream."""
+        """Try instant webdl-bridge mirrors, then Perfil 1 torrents, then hoster downloads."""
         if not req_id:
             return None, None
         parts = req_id.split(":")
@@ -252,25 +256,39 @@ class StreamResolver:
         media_type = "series" if is_series else "movie"
 
         try:
-            streams = self.streams_for(media_type, req_id)
+            streams = self.streams_for(media_type, req_id, allow_fallback=False)
         except Exception as ex:
             self.log(f"fallback streams_for failed for {req_id}: {ex}")
             streams = []
 
-        tried = 0
+        instant_cands = []
+        download_cands = []
         for st in streams:
             cand = self.extract_bridge_link(st)
             if not cand or cand == failed_link or self.is_failed(cand):
                 continue
-            tried += 1
-            self.log(f"fallback mirror[{tried}] for {req_id}: {cand[:80]}")
-            kind, target = self.resolve_async(cand, ep_ctx) or (None, None)
-            if kind in ("redirect", "file"):
-                return kind, target
-            if isinstance(target, str) and target.startswith("downloading:"):
-                return kind, target
-            if tried >= max_mirrors:
-                break
+            if self._is_instant_stream(st):
+                instant_cands.append(cand)
+            else:
+                download_cands.append(cand)
+
+        def _try_cands(cands, label):
+            tried = 0
+            for cand in cands:
+                tried += 1
+                self.log(f"fallback {label}[{tried}] for {req_id}: {cand[:80]}")
+                kind, target = self.resolve_async(cand, ep_ctx) or (None, None)
+                if kind in ("redirect", "file"):
+                    return kind, target
+                if isinstance(target, str) and target.startswith("downloading:"):
+                    return kind, target
+                if tried >= max_mirrors:
+                    break
+            return None, None
+
+        kind, target = _try_cands(instant_cands, "instant")
+        if kind is not None or target is not None:
+            return kind, target
 
         fallback_base = self.settings.aiostreams_fallback_url or self.settings.aiostreams_url
         aio_streams = (
@@ -284,7 +302,7 @@ class StreamResolver:
                 self.log(f"fallback aiostreams non-bridge for {req_id}: {url[:80]}")
                 return "redirect", url
 
-        return None, None
+        return _try_cands(download_cands, "download")
 
     def prefetch_next_episode(self, req_id):
         if not self.settings.prefetch_next or not req_id or req_id.count(":") != 2:
@@ -420,7 +438,7 @@ class StreamResolver:
             return (2, True)
         return (2, False)
 
-    def streams_for(self, media_type, req_id):
+    def streams_for(self, media_type, req_id, *, allow_fallback=True):
         with self.state.lock:
             cached = self.state.stream_cache.get((media_type, req_id))
             if cached and (time.time() - cached[0] < self.settings.stream_ttl):
@@ -691,7 +709,11 @@ class StreamResolver:
                     },
                 }
             )
-        if not streams and self.settings.aiostreams_fallback_url:
+        if (
+            allow_fallback
+            and self.settings.aiostreams_fallback_url
+            and not any(self._is_instant_stream(st) for st in streams)
+        ):
             fb = (
                 self.fetch_aiostreams_streams(
                     media_type, req_id, base_url=self.settings.aiostreams_fallback_url
@@ -699,8 +721,11 @@ class StreamResolver:
                 or []
             )
             fb = [st for st in fb if self.extract_bridge_link(st) is None]
-            self.log(f"streams_for empty fallback for {media_type}/{req_id}: {len(fb)} stream(s)")
-            return fb
+            if fb:
+                self.log(
+                    f"streams_for torrent-first fallback for {media_type}/{req_id}: {len(fb)} stream(s)"
+                )
+                return fb
         return streams
 
     @staticmethod
