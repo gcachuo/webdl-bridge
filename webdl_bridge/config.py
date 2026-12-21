@@ -88,6 +88,7 @@ class Settings:
     prefetch_next: bool
     aiostreams_url: str
     aiostreams_fallback_url: str
+    aiostreams_timeout: int
     meta_upstream: str
     meta_auto_merge_short: bool
     meta_merge_short_ids: set
@@ -186,6 +187,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         prefetch_next=env.get("PREFETCH_NEXT", "true").lower() == "true",
         aiostreams_url=env.get("AIOSTREAMS_URL", "").rstrip("/"),
         aiostreams_fallback_url=env.get("AIOSTREAMS_FALLBACK_URL", "").rstrip("/"),
+        aiostreams_timeout=int(env.get("AIOSTREAMS_TIMEOUT", "26")),
         meta_upstream=env.get("META_UPSTREAM", "http://localhost:4000").rstrip("/"),
         meta_auto_merge_short=env.get("META_AUTO_MERGE_SHORT", "true").lower() == "true",
         meta_merge_short_ids=_env_hosts(env, "META_MERGE_SHORT_IDS", ""),

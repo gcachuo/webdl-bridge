@@ -231,7 +231,7 @@ class StreamResolver:
                 f"{base}/stream/{media_type}/"
                 f"{urllib.parse.quote(req_id)}.json"
             )
-            data = json.loads(self.http_get(url, timeout=15))
+            data = json.loads(self.http_get(url, timeout=self.settings.aiostreams_timeout))
             return data.get("streams") or []
         except Exception as ex:
             self.log(f"AIOStreams lookup failed for {media_type}/{req_id}: {ex}")
