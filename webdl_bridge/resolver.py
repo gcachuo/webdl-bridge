@@ -57,6 +57,7 @@ class StreamResolver:
         "failed to decrypt file attributes",
         "invalid link or key",
         "file not found",
+        "was not found",
         "no longer available",
         "missing an 'http://' or 'https://' protocol",
     )

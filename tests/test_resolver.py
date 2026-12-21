@@ -40,6 +40,11 @@ class TestStreamResolver(unittest.TestCase):
             )
         )
         self.assertTrue(StreamResolver.is_permanent_resolve_error("HTTP 404: Not Found"))
+        self.assertTrue(
+            StreamResolver.is_permanent_resolve_error(
+                'HTTP 500: {"success":false,"detail":"This file was not found on Streamtape."}'
+            )
+        )
         self.assertTrue(StreamResolver.is_permanent_resolve_error("extraction failed"))
         self.assertTrue(StreamResolver.is_permanent_resolve_error("gate page format not recognized"))
 
