@@ -332,6 +332,43 @@ class TestStreamResolver(unittest.TestCase):
         self.assertIn("cooldown active", str(ctx.exception))
         self.assertEqual(len(calls), 1)
 
+    def test_streams_for_empty_falls_back_to_aiostreams_fallback_url(self):
+        import time as _time
+        from webdl_bridge.http_utils import b64e
+
+        settings = load_settings(
+            {
+                "TORBOX_API": "tb",
+                "JACKETT_APIKEY": "jk",
+                "INDEXERS": "ix1",
+                "AIOSTREAMS_URL": "http://localhost:4000/stremio/main/tok",
+                "AIOSTREAMS_FALLBACK_URL": "http://localhost:4000/stremio/p1/tok",
+            }
+        )
+        state = BridgeState(settings)
+        state.stream_cache[("movie", "tt0133093")] = (_time.time(), [], None)
+
+        class _StubMeta:
+            def cinemeta_meta(self, _mt, _id):
+                return {"name": "The Matrix", "original_name": "The Matrix", "year": "1999"}
+
+        resolver = StreamResolver(
+            settings, state, _StubDirect(), _StubMeta(), None, _StubTorbox(), log_fn=lambda _m: None
+        )
+        seen = []
+
+        def fake_fetch(mt, rid, *, base_url=None):
+            seen.append((mt, rid, base_url))
+            return [
+                {"url": f"http://localhost:4001/bridge/r/{b64e('https://voe.sx/e/x|tt0133093|tt0133093')}"},
+                {"url": "https://comet.example/resolve/matrix.mkv"},
+            ]
+
+        resolver.fetch_aiostreams_streams = fake_fetch
+        out = resolver.streams_for("movie", "tt0133093")
+        self.assertEqual(seen, [("movie", "tt0133093", "http://localhost:4000/stremio/p1/tok")])
+        self.assertEqual(out, [{"url": "https://comet.example/resolve/matrix.mkv"}])
+
 
 if __name__ == "__main__":
     unittest.main()
