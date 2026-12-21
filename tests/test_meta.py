@@ -3,8 +3,8 @@
 import json
 import unittest
 
-from webdl_bridge.config import _env_episode_groups, load_settings
-from webdl_bridge.meta import MetaClient
+from webdl_bridge.config import _env_episode_groups, _env_split_double_ids, load_settings
+from webdl_bridge.meta import MetaClient, split_long_merged_episodes
 from webdl_bridge.resolver import StreamResolver
 from webdl_bridge.state import BridgeState
 
@@ -95,6 +95,36 @@ class TestMetaEpisodeGroups(unittest.TestCase):
         self.assertEqual(resolver.resolve_next_episode_id("tt0115200:1:2"), "tt0115200:2:1")
         self.assertIsNone(resolver.resolve_next_episode_id("tt0115200:2:2"))
         state.shutdown(wait=False)
+
+
+class TestSplitDoubleEpisodes(unittest.TestCase):
+    def test_env_split_double_ids_parser(self):
+        parsed = _env_split_double_ids(
+            {"META_SPLIT_DOUBLE_IDS": "tt0386676:3;4, tmdb:2316:3;5, tt9999999"},
+            "META_SPLIT_DOUBLE_IDS",
+        )
+        self.assertEqual(parsed, {"tt0386676": {3, 4}, "tmdb:2316": {3, 5}, "tt9999999": None})
+
+    def test_split_long_merged_episodes_by_runtime(self):
+        vids = []
+        for i in range(1, 24):
+            rt = "42min" if i == 10 else ("43min" if i == 23 else "22min")
+            name = "A Benihana Christmas" if i == 10 else ("The Job" if i == 23 else f"Ep {i}")
+            vids.append({"id": f"tt0386676:3:{i}", "season": 3, "episode": i, "number": i, "name": name, "runtime": rt})
+
+        # Disabled by default
+        self.assertIsNone(split_long_merged_episodes(vids, 3, "tt0386676", split_double_by_runtime=False))
+
+        # Enabled: 23 -> 25 episodes
+        out = split_long_merged_episodes(vids, 3, "tt0386676", split_double_by_runtime=True)
+        self.assertIsNotNone(out)
+        self.assertEqual(len(out), 25)
+        self.assertEqual(out[9]["name"], "A Benihana Christmas (Parte 1)")
+        self.assertEqual(out[10]["name"], "A Benihana Christmas (Parte 2)")
+        self.assertEqual(out[11]["name"], "Ep 11")
+        self.assertEqual(out[11]["id"], "tt0386676:3:12")
+        self.assertEqual(out[23]["name"], "The Job (Parte 1)")
+        self.assertEqual(out[24]["name"], "The Job (Parte 2)")
 
 
 if __name__ == "__main__":

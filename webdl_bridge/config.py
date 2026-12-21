@@ -40,6 +40,30 @@ def _env_episode_groups(environ, name):
     return out
 
 
+def _env_split_double_ids(environ, name):
+    out = {}
+    for tok in environ.get(name, "").split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        tok_l = tok.lower()
+        # Split trailing :seasons only when token has a season spec (digits/ranges/semicolons)
+        # Careful: ids can be "tmdb:2316" or "tmdb:2316:3,4" -> use ';' or check after last ':'
+        parts = tok_l.split(":")
+        if tok_l.startswith("tmdb:") and len(parts) >= 3:
+            key = f"{parts[0]}:{parts[1]}"
+            seasons_raw = parts[2]
+        elif not tok_l.startswith("tmdb:") and len(parts) >= 2:
+            key = parts[0]
+            seasons_raw = parts[1]
+        else:
+            out[tok_l] = None
+            continue
+        seasons = {int(s) for s in seasons_raw.split(";") if s.strip().isdigit()}
+        out[key] = seasons or None
+    return out
+
+
 @dataclass
 class Settings:
     port: int
@@ -68,6 +92,7 @@ class Settings:
     meta_merge_short_ids: set
     meta_no_merge_short_ids: set
     meta_episode_groups: dict
+    meta_split_double_ids: dict
     jellyfin_url: str
     jellyfin_api_key: str
     jellyfin_poll_interval: int
@@ -164,6 +189,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         meta_merge_short_ids=_env_hosts(env, "META_MERGE_SHORT_IDS", ""),
         meta_no_merge_short_ids=_env_hosts(env, "META_NO_MERGE_SHORT_IDS", ""),
         meta_episode_groups=_env_episode_groups(env, "META_EPISODE_GROUPS"),
+        meta_split_double_ids=_env_split_double_ids(env, "META_SPLIT_DOUBLE_IDS"),
         jellyfin_url=env.get("JELLYFIN_URL", "").rstrip("/"),
         jellyfin_api_key=env.get("JELLYFIN_API_KEY", "").strip(),
         jellyfin_poll_interval=int(env.get("JELLYFIN_POLL_INTERVAL", "30")),
