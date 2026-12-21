@@ -279,12 +279,58 @@ class TestStreamResolver(unittest.TestCase):
 
         # When all bridge mirrors fail, fall back to first non-bridge AIOStreams stream
         resolver.streams_for = lambda _mt, _rid: []
-        resolver.fetch_aiostreams_streams = lambda _mt, _rid: [
+        resolver.fetch_aiostreams_streams = lambda _mt, _rid, **_kw: [
             {"url": f"http://localhost:4001/bridge/r/{b64e(dead + '|tt0121220:1:1|tt0121220:1:1')}"},
             {"url": "https://comet.example/resolve/video.mkv"},
         ]
         kind, target = resolver.resolve_fallback(dead, "tt0121220:1:1", "tt0121220:1:1")
         self.assertEqual((kind, target), ("redirect", "https://comet.example/resolve/video.mkv"))
+
+    def test_resolve_fallback_uses_aiostreams_fallback_url(self):
+        settings = load_settings(
+            {
+                "TORBOX_API": "tb",
+                "JACKETT_APIKEY": "jk",
+                "INDEXERS": "ix1",
+                "AIOSTREAMS_URL": "http://localhost:4000/stremio/main/tok",
+                "AIOSTREAMS_FALLBACK_URL": "http://localhost:4000/stremio/nobridge/tok",
+            }
+        )
+        state = BridgeState(settings)
+        resolver = StreamResolver(settings, state, _StubDirect(), None, None, _StubTorbox(), log_fn=lambda _m: None)
+        resolver.streams_for = lambda _mt, _rid: []
+        seen_urls = []
+
+        def fake_fetch(_mt, _rid, *, base_url=None):
+            seen_urls.append(base_url)
+            return [{"url": "https://comet.example/resolve/fallback.mkv"}]
+
+        resolver.fetch_aiostreams_streams = fake_fetch
+        kind, target = resolver.resolve_fallback("https://voe.sx/e/dead", "tt0121220:1:1", "tt0121220:1:1")
+        self.assertEqual(seen_urls, ["http://localhost:4000/stremio/nobridge/tok"])
+        self.assertEqual((kind, target), ("redirect", "https://comet.example/resolve/fallback.mkv"))
+
+    def test_ensure_webdl_rate_limit_exceeded_activates_cooldown(self):
+        settings = load_settings(
+            {"TORBOX_API": "tb", "JACKETT_APIKEY": "jk", "INDEXERS": "ix1"}
+        )
+        state = BridgeState(settings)
+        client = TorBoxClient(
+            settings, state, _StubDirect(), log_fn=lambda _m: None, rate_limit_cooldown=60
+        )
+        calls = []
+
+        def fake_create(_link):
+            calls.append(1)
+            raise RuntimeError('HTTP 429: {"success":false,"error":"RATE_LIMIT_EXCEEDED"}')
+
+        client.create_webdl = fake_create
+        with self.assertRaises(RuntimeError):
+            client.ensure_webdl("https://example.com/1")
+        with self.assertRaises(RuntimeError) as ctx:
+            client.ensure_webdl("https://example.com/2")
+        self.assertIn("cooldown active", str(ctx.exception))
+        self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":

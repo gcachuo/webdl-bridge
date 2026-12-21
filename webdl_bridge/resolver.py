@@ -221,12 +221,13 @@ class StreamResolver:
         except Exception:
             return None
 
-    def fetch_aiostreams_streams(self, media_type, req_id):
-        if not self.settings.aiostreams_url or not req_id:
+    def fetch_aiostreams_streams(self, media_type, req_id, *, base_url=None):
+        base = base_url or self.settings.aiostreams_url
+        if not base or not req_id:
             return None
         try:
             url = (
-                f"{self.settings.aiostreams_url}/stream/{media_type}/"
+                f"{base}/stream/{media_type}/"
                 f"{urllib.parse.quote(req_id)}.json"
             )
             data = json.loads(self.http_get(url, timeout=15))
@@ -270,7 +271,10 @@ class StreamResolver:
             if tried >= max_mirrors:
                 break
 
-        aio_streams = self.fetch_aiostreams_streams(media_type, req_id) or []
+        fallback_base = self.settings.aiostreams_fallback_url or self.settings.aiostreams_url
+        aio_streams = (
+            self.fetch_aiostreams_streams(media_type, req_id, base_url=fallback_base) or []
+        )
         for st in aio_streams:
             if self.extract_bridge_link(st) is not None:
                 continue

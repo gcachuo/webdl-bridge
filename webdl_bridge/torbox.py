@@ -36,6 +36,7 @@ class TorBoxClient:
         http_post_json_fn=http_post_json,
         http_get_noredirect_fn=http_get_noredirect,
         log_fn=log,
+        rate_limit_cooldown=60,
     ):
         self.settings = settings
         self.state = state
@@ -45,6 +46,8 @@ class TorBoxClient:
         self.http_post_json = http_post_json_fn
         self.http_get_noredirect = http_get_noredirect_fn
         self.log = log_fn
+        self.rate_limit_cooldown = rate_limit_cooldown
+        self._rate_limit_until = 0.0
 
     def supported_host(self, url):
         """Only emit hosters TorBox can actually resolve (allowlist, 6h cache)."""
@@ -483,6 +486,8 @@ class TorBoxClient:
                     return item, web_id
             except Exception:
                 pass
+        if time.time() < self._rate_limit_until:
+            raise RuntimeError("HTTP 429: RATE_LIMIT_EXCEEDED (cooldown active)")
         res = None
         for attempt in range(max_retries + 1):
             self.log(f"creating webdl for {link[:80]}")
@@ -491,6 +496,13 @@ class TorBoxClient:
                 break
             except RuntimeError as e:
                 msg = str(e)
+                if "HTTP 429" in msg and "RATE_LIMIT_EXCEEDED" in msg:
+                    self._rate_limit_until = time.time() + self.rate_limit_cooldown
+                    self.log(
+                        f"torbox RATE_LIMIT_EXCEEDED, entering cooldown for "
+                        f"{self.rate_limit_cooldown}s"
+                    )
+                    raise
                 if "HTTP 429" in msg and "ACTIVE_LIMIT" in msg and attempt < max_retries:
                     evicted = self.evict_stalled_downloads(max_evict=1)
                     delay = 1 if evicted > 0 else retry_delays[min(attempt, len(retry_delays) - 1)]
