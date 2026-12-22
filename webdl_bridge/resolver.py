@@ -822,6 +822,11 @@ class StreamResolver:
         if web_id and files:
             return self.pick_extracted(web_id, files, ep_ctx)
 
+        h = host_of(link)
+        unsupported = getattr(self.settings, "torbox_unsupported_hosts", set()) or set()
+        if any(h == u or h.endswith("." + u) for u in unsupported):
+            raise RuntimeError(f"UNSUPPORTED_SITE: {h} not supported by TorBox")
+
         item, web_id = self.torbox.ensure_webdl(
             link, progress_cb=lambda ph, pc: self.set_progress(orig_link, ph, pc)
         )
