@@ -499,6 +499,54 @@ class TestStreamResolver(unittest.TestCase):
         self.assertIn("stalled at 0%", str(ctx.exception))
         torbox.delete_webdl.assert_called_once_with(777)
 
+    def test_audio_lang_rank_classifies_latino_neutral_and_sub(self):
+        self.assertEqual(StreamResolver._audio_lang_rank("FMA S01E01 BLU-RAY 720P.español latino.MEGA"), 0)
+        self.assertEqual(StreamResolver._audio_lang_rank("FMA S01E01 HD Latino VOE"), 0)
+        self.assertEqual(StreamResolver._audio_lang_rank("FMA S01E01 Dual Audio"), 0)
+        self.assertEqual(StreamResolver._audio_lang_rank("FMA S01E01 1080p"), 1)
+        self.assertEqual(StreamResolver._audio_lang_rank("FMA S01E01 BDRIP.japonés.sub.MEGA"), 2)
+        self.assertEqual(StreamResolver._audio_lang_rank("FMA S01E01 subtitulado"), 2)
+        self.assertEqual(StreamResolver._audio_lang_rank("FMA S01E01 VOSE"), 2)
+        self.assertEqual(StreamResolver._audio_lang_rank("FMA S01E01 sub español"), 2)
+
+    def test_resolve_fallback_prefers_latino_download_over_cached_sub(self):
+        from webdl_bridge.http_utils import b64e
+
+        settings = load_settings(
+            {"TORBOX_API": "tb", "JACKETT_APIKEY": "jk", "INDEXERS": "ix1"}
+        )
+        state = BridgeState(settings)
+        resolver = StreamResolver(
+            settings, state, _StubDirect(), None, None, _StubTorbox(), log_fn=lambda _m: None
+        )
+        sub_link = "https://mega.nz/file/sub_cached"
+        lat_link = "https://mega.nz/file/latino_dl"
+        resolver.streams_for = lambda _mt, _rid, **_kw: [
+            {
+                "name": "[TB+] ⚡\nWebDL\nlamovie",
+                "behaviorHints": {"filename": "FMA.S01E01.BDRIP.japonés.sub.MEGA-LaMovie"},
+                "url": f"http://localhost:4001/bridge/r/{b64e(sub_link + '|tt1355642:1:1|tt1355642:1:1')}",
+            },
+            {
+                "name": "[TB] ⏳\nWebDL\nlamovie",
+                "behaviorHints": {"filename": "FMA.S01E01.BLU-RAY 720P.español latino.MEGA-LaMovie"},
+                "url": f"http://localhost:4001/bridge/r/{b64e(lat_link + '|tt1355642:1:1|tt1355642:1:1')}",
+            },
+        ]
+        resolver.fetch_aiostreams_streams = lambda _mt, _rid, **_kw: []
+        resolver.resolve_async = lambda link, _ctx: (
+            (None, "downloading:Preparando...") if link == lat_link else ("redirect", "https://cdn/sub.mp4")
+        )
+        kind, target = resolver.resolve_fallback("https://voe.sx/e/dead", "tt1355642:1:1", "tt1355642:1:1")
+        self.assertEqual((kind, target), (None, "downloading:Preparando..."))
+
+        # When latino download fails, fall back to subbed stream
+        resolver.resolve_async = lambda link, _ctx: (
+            ("redirect", "https://cdn/sub.mp4") if link == sub_link else (None, "error")
+        )
+        kind, target = resolver.resolve_fallback("https://voe.sx/e/dead", "tt1355642:1:1", "tt1355642:1:1")
+        self.assertEqual((kind, target), ("redirect", "https://cdn/sub.mp4"))
+
 
 if __name__ == "__main__":
     unittest.main()

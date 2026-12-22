@@ -244,10 +244,44 @@ class StreamResolver:
         r"(latino|espa[ñn]ol|castellano|spanish|\blat\b|\besp\b)", re.IGNORECASE
     )
     _SPANISH_FLAGS = ("🇲🇽", "🇪🇸", "🇦🇷", "🇨🇴")
+    _LATINO_AUDIO_RE = re.compile(
+        r"(latino|espa[ñn]ol\s+latino|\bdual\b|\blat\b|espa[ñn]ol|castellano)",
+        re.IGNORECASE,
+    )
+    _SUB_ONLY_RE = re.compile(
+        r"(japon[eé]s|japanese|\bsub\b|subtitulad|\bvose\b|sub\s*esp|ingl[eé]s|english)",
+        re.IGNORECASE,
+    )
 
     @staticmethod
     def _is_instant_stream(st):
         return "[TB+] ⚡" in ((st or {}).get("name") or "")
+
+    @classmethod
+    def _audio_lang_rank(cls, text):
+        t = str(text or "")
+        if cls._LATINO_AUDIO_RE.search(t) and not re.search(
+            r"sub\s*espa[ñn]ol|espa[ñn]ol\s*sub", t, re.IGNORECASE
+        ):
+            return 0
+        if cls._SUB_ONLY_RE.search(t):
+            return 2
+        return 1
+
+    @classmethod
+    def _stream_lang_rank(cls, st):
+        st = st or {}
+        hints = st.get("behaviorHints") or {}
+        text = " ".join(
+            str(x)
+            for x in (
+                st.get("name") or "",
+                st.get("description") or "",
+                hints.get("filename") or "",
+            )
+            if x
+        )
+        return cls._audio_lang_rank(text)
 
     @classmethod
     def _is_spanish_stream(cls, st):
@@ -285,11 +319,15 @@ class StreamResolver:
 
         instant_cands = []
         download_cands = []
+        sub_cands = []
         for st in streams:
             cand = self.extract_bridge_link(st)
             if not cand or cand == failed_link or self.is_failed(cand):
                 continue
-            if self._is_instant_stream(st):
+            lrank = self._stream_lang_rank(st)
+            if lrank >= 2:
+                sub_cands.append(cand)
+            elif self._is_instant_stream(st):
                 instant_cands.append(cand)
             else:
                 download_cands.append(cand)
@@ -335,6 +373,10 @@ class StreamResolver:
             return "redirect", url
 
         kind, target = _try_cands(download_cands, "download")
+        if kind is not None or target is not None:
+            return kind, target
+
+        kind, target = _try_cands(sub_cands, "sub")
         if kind is not None or target is not None:
             return kind, target
 
@@ -706,8 +748,19 @@ class StreamResolver:
         ranked = []
         for it in items:
             tier, is_cached = self.item_ready_state(it)
-            ranked.append((tier, not it.get("_season_matched", False), is_cached, it))
-        ranked.sort(key=lambda r: (r[0], r[1]))
+            real_link, _ = self.dest_entry(it)
+            is_direct = self.direct.input_host(real_link) is not None
+            lang_rank = self._audio_lang_rank(it.get("title") or "")
+            ranked.append((tier, lang_rank, is_direct, is_cached, it))
+        ranked.sort(
+            key=lambda r: (
+                r[0] == 3,
+                r[1],
+                r[0],
+                not r[2],
+                not r[4].get("_season_matched", False),
+            )
+        )
 
         if season is not None and episode is not None:
             if season_pairing and season_pairing[0]:
@@ -718,7 +771,7 @@ class StreamResolver:
         else:
             ep_ctx = ""
         streams = []
-        for tier, _, is_cached, it in ranked:
+        for tier, _, _, is_cached, it in ranked:
             real_link, _ = self.dest_entry(it)
             is_direct = self.direct.input_host(real_link) is not None
             token = b64e(f"{it['link']}|{ep_ctx}|{req_id}")
@@ -753,7 +806,10 @@ class StreamResolver:
         if (
             allow_fallback
             and self.settings.aiostreams_fallback_url
-            and not any(self._is_instant_stream(st) for st in streams)
+            and not any(
+                self._is_instant_stream(st) and self._stream_lang_rank(st) < 2
+                for st in streams
+            )
         ):
             fb = (
                 self.fetch_aiostreams_streams(
