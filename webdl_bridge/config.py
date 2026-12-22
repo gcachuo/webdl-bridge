@@ -104,6 +104,8 @@ class Settings:
     extract_ttl: int
     failed_ttl: int
     tmdb_api: str
+    hls_remux_enabled: bool
+    hls_remux_timeout: int
     ua: str = "webdl-bridge/1.0"
     playable: tuple = (".mkv", ".mp4", ".avi", ".m4v", ".ts", ".mov", ".wmv", ".webm")
     archive: tuple = (".rar", ".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".001")
@@ -205,6 +207,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         extract_ttl=int(env.get("EXTRACT_TTL", str(30 * 86400))),
         failed_ttl=int(env.get("FAILED_TTL", "21600")),
         tmdb_api=env.get("TMDB_API", "").strip(),
+        hls_remux_enabled=env.get("HLS_REMUX_ENABLED", "true").lower() == "true",
+        hls_remux_timeout=int(env.get("HLS_REMUX_TIMEOUT", "180")),
         streamtape_hosts=st_hosts,
         streamtape_cdn_host_res=st_cdn_res,
         voe_hosts=voe_hosts,

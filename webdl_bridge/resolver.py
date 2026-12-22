@@ -805,6 +805,9 @@ class StreamResolver:
             with self.state.lock:
                 self.state.failed.pop(orig_link, None)
                 self.state.failed.pop(link, None)
+            remux = self.remux_hls_to_mp4(link, direct_url)
+            if remux:
+                return "file", remux
             return "redirect", direct_url
 
         web_id = entry.get("web_id")
@@ -930,6 +933,82 @@ class StreamResolver:
 
         self.state.bg_pool.submit(run)
         return ev
+
+    def _cleanup_hls_cache(self, hls_dir):
+        if not hls_dir or not os.path.isdir(hls_dir):
+            return
+        cutoff = time.time() - getattr(self.settings, "extract_ttl", 30 * 86400)
+        try:
+            for name in os.listdir(hls_dir):
+                if not (name.endswith(".mp4") or name.endswith(".part")):
+                    continue
+                path = os.path.join(hls_dir, name)
+                try:
+                    if os.path.getmtime(path) < cutoff:
+                        os.unlink(path)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    def remux_hls_to_mp4(self, link, hls_url):
+        if not getattr(self.settings, "hls_remux_enabled", True):
+            return None
+        scratch_dir = getattr(self.settings, "scratch_dir", "") or ""
+        if not scratch_dir:
+            return None
+        if not urllib.parse.urlparse(hls_url).path.lower().endswith(".m3u8"):
+            return None
+        cache_key = hashlib.sha256(link.encode()).hexdigest()[:16]
+        hls_dir = os.path.join(scratch_dir, "hls")
+        fn = f"{cache_key}.mp4"
+        fpath = os.path.join(hls_dir, fn)
+        part = fpath + ".part"
+        try:
+            os.makedirs(hls_dir, exist_ok=True)
+        except OSError as ex:
+            self.log(f"hls remux mkdir failed: {ex}")
+            return None
+        self._cleanup_hls_cache(hls_dir)
+        if os.path.isfile(fpath) and os.path.getsize(fpath) > 0:
+            return cache_key, fn, fpath, os.path.getsize(fpath)
+        timeout = getattr(self.settings, "hls_remux_timeout", 180)
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-i",
+            hls_url,
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a",
+            "-c",
+            "copy",
+            "-bsf:a",
+            "aac_adtstoasc",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+            part,
+        ]
+        try:
+            res = subprocess.run(cmd, timeout=timeout, check=False)
+            if res.returncode == 0 and os.path.isfile(part) and os.path.getsize(part) > 0:
+                os.replace(part, fpath)
+                return cache_key, fn, fpath, os.path.getsize(fpath)
+            self.log(f"hls remux failed rc={res.returncode} for {link[:80]}")
+        except Exception as ex:
+            self.log(f"hls remux error for {link[:80]}: {ex}")
+        try:
+            if os.path.isfile(part):
+                os.unlink(part)
+        except OSError:
+            pass
+        return None
 
     def resolve_async(self, link, ep_ctx=None):
         """Wait up to RESOLVE_FAILFAST seconds; if still running, return ('downloading', msg)."""
