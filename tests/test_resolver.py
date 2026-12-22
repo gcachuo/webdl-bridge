@@ -282,17 +282,30 @@ class TestStreamResolver(unittest.TestCase):
         kind, target = resolver.resolve_fallback(dead, "tt0121220:1:1", "tt0121220:1:1")
         self.assertEqual((kind, target), ("redirect", "https://cdn.example/alive.mp4"))
 
-        # When all instant bridge mirrors fail, prefer Perfil 1 torrents over slow hoster downloads
+        # When all instant bridge mirrors fail, prefer Spanish Perfil 1 torrents over slow hoster downloads
         mf = "https://www.mediafire.com/file/slow.rar/file"
         resolver.streams_for = lambda _mt, _rid, **_kw: [
             {"name": "[TB] ⏳\nWebDL\nlamovie", "url": f"http://localhost:4001/bridge/r/{b64e(mf + '|tt0121220:1:1|tt0121220:1:1')}"},
         ]
         resolver.fetch_aiostreams_streams = lambda _mt, _rid, **_kw: [
             {"url": f"http://localhost:4001/bridge/r/{b64e(dead + '|tt0121220:1:1|tt0121220:1:1')}"},
-            {"url": "https://comet.example/resolve/video.mkv"},
+            {"name": "1080p 🗣️Español 🇲🇽", "url": "https://comet.example/resolve/video.mkv"},
         ]
         kind, target = resolver.resolve_fallback(dead, "tt0121220:1:1", "tt0121220:1:1")
         self.assertEqual((kind, target), ("redirect", "https://comet.example/resolve/video.mkv"))
+
+        # When Perfil 1 only has non-Spanish torrent, prefer Spanish hoster download first
+        resolver.fetch_aiostreams_streams = lambda _mt, _rid, **_kw: [
+            {"name": "DVDRip 🗣️Inglés 🇺🇸", "url": "https://comet.example/resolve/eng.avi"},
+        ]
+        resolver.resolve_async = lambda link, _ctx: (None, "downloading:Preparando tu video...") if link == mf else (None, "error")
+        kind, target = resolver.resolve_fallback(dead, "tt0121220:1:1", "tt0121220:1:1")
+        self.assertEqual((kind, target), (None, "downloading:Preparando tu video..."))
+
+        # When hoster download also fails, fall back to non-Spanish Perfil 1 torrent
+        resolver.resolve_async = lambda _link, _ctx: (None, "error")
+        kind, target = resolver.resolve_fallback(dead, "tt0121220:1:1", "tt0121220:1:1")
+        self.assertEqual((kind, target), ("redirect", "https://comet.example/resolve/eng.avi"))
 
         # When Perfil 1 also returns nothing, fall back to slow hoster download
         resolver.fetch_aiostreams_streams = lambda _mt, _rid, **_kw: []
