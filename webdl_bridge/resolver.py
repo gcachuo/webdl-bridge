@@ -240,9 +240,31 @@ class StreamResolver:
     def fetch_ranked_next_streams(self, next_id):
         return self.fetch_aiostreams_streams("series", next_id)
 
+    _SPANISH_RE = re.compile(
+        r"(latino|espa[ñn]ol|castellano|spanish|\blat\b|\besp\b)", re.IGNORECASE
+    )
+    _SPANISH_FLAGS = ("🇲🇽", "🇪🇸", "🇦🇷", "🇨🇴")
+
     @staticmethod
     def _is_instant_stream(st):
         return "[TB+] ⚡" in ((st or {}).get("name") or "")
+
+    @classmethod
+    def _is_spanish_stream(cls, st):
+        st = st or {}
+        hints = st.get("behaviorHints") or {}
+        text = " ".join(
+            str(x)
+            for x in (
+                st.get("name") or "",
+                st.get("description") or "",
+                hints.get("filename") or "",
+            )
+            if x
+        )
+        return any(flag in text for flag in cls._SPANISH_FLAGS) or bool(
+            cls._SPANISH_RE.search(text)
+        )
 
     def resolve_fallback(self, failed_link, ep_ctx, req_id, max_mirrors=2):
         """Try instant webdl-bridge mirrors, then Perfil 1 torrents, then hoster downloads."""
@@ -294,15 +316,34 @@ class StreamResolver:
         aio_streams = (
             self.fetch_aiostreams_streams(media_type, req_id, base_url=fallback_base) or []
         )
+        spanish_aio = []
+        other_aio = []
         for st in aio_streams:
             if self.extract_bridge_link(st) is not None:
                 continue
             url = (st or {}).get("url") or ""
-            if url.startswith("http"):
-                self.log(f"fallback aiostreams non-bridge for {req_id}: {url[:80]}")
-                return "redirect", url
+            if not url.startswith("http"):
+                continue
+            if self._is_spanish_stream(st):
+                spanish_aio.append(url)
+            else:
+                other_aio.append(url)
 
-        return _try_cands(download_cands, "download")
+        if spanish_aio:
+            url = spanish_aio[0]
+            self.log(f"fallback aiostreams spanish non-bridge for {req_id}: {url[:80]}")
+            return "redirect", url
+
+        kind, target = _try_cands(download_cands, "download")
+        if kind is not None or target is not None:
+            return kind, target
+
+        if other_aio:
+            url = other_aio[0]
+            self.log(f"fallback aiostreams other non-bridge for {req_id}: {url[:80]}")
+            return "redirect", url
+
+        return None, None
 
     def prefetch_next_episode(self, req_id):
         if not self.settings.prefetch_next or not req_id or req_id.count(":") != 2:
@@ -721,7 +762,7 @@ class StreamResolver:
                 or []
             )
             fb = [st for st in fb if self.extract_bridge_link(st) is None]
-            if fb:
+            if fb and (not streams or any(self._is_spanish_stream(st) for st in fb)):
                 self.log(
                     f"streams_for torrent-first fallback for {media_type}/{req_id}: {len(fb)} stream(s)"
                 )
