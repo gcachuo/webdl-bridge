@@ -508,6 +508,7 @@ class TestVoeCacheAndIntegration(VoeTestBase):
 
     def test_do_resolve_voe_miss_falls_back_once(self):
         self.fake_net({VOE_EMBED: http_error(VOE_EMBED, 404)})
+        self.app.settings.torbox_unsupported_hosts = set()
         self.app.torbox.ensure_webdl = mock.Mock(return_value=(None, "77"))
         self.app.torbox.torbox_mylist = mock.Mock(return_value={
             "download_finished": True,
@@ -517,6 +518,14 @@ class TestVoeCacheAndIntegration(VoeTestBase):
         self.assertEqual(kind, "redirect")
         self.assertIn("web_id=77", target)
         self.app.torbox.ensure_webdl.assert_called_once_with(VOE_EMBED, progress_cb=mock.ANY)
+
+    def test_do_resolve_voe_miss_skips_torbox_by_default(self):
+        self.fake_net({VOE_EMBED: http_error(VOE_EMBED, 404)})
+        self.app.torbox.ensure_webdl = mock.Mock(side_effect=AssertionError("torbox called"))
+        with self.assertRaises(RuntimeError) as ctx:
+            self.app.resolver.do_resolve(VOE_EMBED)
+        self.assertIn("UNSUPPORTED_SITE", str(ctx.exception))
+        self.app.torbox.ensure_webdl.assert_not_called()
 
     def test_resolve_async_voe_skips_local_fastpath(self):
         tmp = tempfile.mkdtemp()
