@@ -418,6 +418,23 @@ class TorBoxClient:
         state = str(item.get("download_state") or item.get("status") or "").lower()
         return any(k in state for k in ("stalled", "checking", "queued", "failed", "error"))
 
+    def delete_webdl(self, web_id):
+        """Best-effort deletion of a TorBox webdl slot."""
+        if web_id is None:
+            return False
+        auth = {"Authorization": f"Bearer {self.settings.torbox_api}"}
+        try:
+            code, _ = self.http_post_json(
+                "https://api.torbox.app/v1/api/webdl/controlwebdownload",
+                {"webdl_id": web_id, "operation": "delete"},
+                timeout=15,
+                headers=auth,
+            )
+            return 200 <= int(code) < 300
+        except Exception as ex:
+            self.log(f"delete_webdl {web_id} failed: {ex}")
+            return False
+
     def evict_stalled_downloads(self, max_evict=1):
         """Inspect active webdls/torrents and delete up to max_evict stalled slots."""
         auth = {"Authorization": f"Bearer {self.settings.torbox_api}"}

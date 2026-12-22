@@ -437,6 +437,68 @@ class TestStreamResolver(unittest.TestCase):
             )
         )
 
+    def test_render_placeholder_uses_thread_id_and_short_duration(self):
+        import os
+        import threading
+        from unittest import mock
+
+        settings = load_settings(
+            {"TORBOX_API": "tb", "JACKETT_APIKEY": "jk", "INDEXERS": "ix1"}
+        )
+        state = BridgeState(settings)
+        resolver = StreamResolver(
+            settings, state, _StubDirect(), None, None, _StubTorbox(), log_fn=lambda _m: None
+        )
+        captured = {}
+
+        def fake_run(cmd, check, timeout):
+            captured["cmd"] = cmd
+            captured["timeout"] = timeout
+            with open(cmd[-1], "wb") as f:
+                f.write(b"mp4")
+
+        with mock.patch("webdl_bridge.resolver.subprocess.run", side_effect=fake_run):
+            out = resolver.render_placeholder("https://example.com/unique-ph-test", "Preparando...")
+        self.addCleanup(lambda: os.path.exists(out) and os.unlink(out))
+        cmd = captured["cmd"]
+        tmp_path = cmd[-1]
+        self.assertIn(f".{threading.get_ident()}.tmp.mp4", tmp_path)
+        self.assertIn("color=c=0x101018:s=1280x720:r=0.2:d=60", cmd)
+        self.assertEqual(captured["timeout"], 20)
+
+    def test_do_resolve_aborts_and_deletes_stalled_zero_progress_webdl(self):
+        from unittest import mock
+
+        settings = load_settings(
+            {
+                "TORBOX_API": "tb",
+                "JACKETT_APIKEY": "jk",
+                "INDEXERS": "ix1",
+                "WEBDL_STALL_TIMEOUT": "1",
+                "BG_RESOLVE_TIMEOUT": "10",
+            }
+        )
+        state = BridgeState(settings)
+        torbox = _StubTorbox()
+        torbox.is_resolver = lambda _link: False
+        torbox.ensure_webdl = lambda _link, progress_cb=None: (
+            {"id": 777, "download_state": "downloading", "progress": 0, "download_speed": 0, "size": 100},
+            777,
+        )
+        torbox.webdl_ready = lambda _item: False
+        torbox.delete_webdl = mock.Mock(return_value=True)
+        direct = _StubDirect()
+        direct.try_direct = lambda _link: None
+        resolver = StreamResolver(
+            settings, state, direct, None, None, torbox, log_fn=lambda _m: None
+        )
+        t_seq = iter([0.0, 0.0, 0.1, 2.0, 2.0, 2.0])
+        with mock.patch("webdl_bridge.resolver.time.time", side_effect=lambda: next(t_seq, 2.0)):
+            with self.assertRaises(TimeoutError) as ctx:
+                resolver.do_resolve("https://mega.nz/file/stalled")
+        self.assertIn("stalled at 0%", str(ctx.exception))
+        torbox.delete_webdl.assert_called_once_with(777)
+
 
 if __name__ == "__main__":
     unittest.main()

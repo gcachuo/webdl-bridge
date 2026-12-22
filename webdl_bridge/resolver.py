@@ -130,9 +130,9 @@ class StreamResolver:
                 f"drawtext=expansion=none{font_opt}:text='{esc(phase)}':"
                 f"fontcolor=white:fontsize=44:x=(w-text_w)/2:y=(h-text_h)/2"
             )
-        dur = "45" if is_probe else "600"
+        dur = "45" if is_probe else "60"
         fps = "1" if is_probe else "0.2"
-        tmp = f"{out}.{os.getpid()}.tmp.mp4"
+        tmp = f"{out}.{os.getpid()}.{threading.get_ident()}.tmp.mp4"
         try:
             subprocess.run(
                 [
@@ -145,7 +145,7 @@ class StreamResolver:
                     "-movflags", "+faststart", tmp,
                 ],
                 check=True,
-                timeout=10,
+                timeout=20,
             )
             os.replace(tmp, out)
             with self.state.lock:
@@ -872,6 +872,8 @@ class StreamResolver:
             link, progress_cb=lambda ph, pc: self.set_progress(orig_link, ph, pc)
         )
         deadline = time.time() + self.settings.bg_resolve_timeout
+        stall_timeout = getattr(self.settings, "webdl_stall_timeout", 180)
+        stall_since = time.time()
         while time.time() < deadline:
             if not item:
                 item = self.torbox.torbox_mylist(web_id)
@@ -917,6 +919,29 @@ class StreamResolver:
                 self.set_progress(orig_link, "Descargando...", pct_val)
             sz = fmt_size(item.get("size") or 0) if item else ""
             if item and not self.torbox.webdl_ready(item):
+                try:
+                    prog = float(item.get("progress") or 0)
+                except Exception:
+                    prog = 0.0
+                try:
+                    spd = float(item.get("download_speed") or 0)
+                except Exception:
+                    spd = 0.0
+                if prog > 0 or spd > 0:
+                    stall_since = None
+                else:
+                    if stall_since is None:
+                        stall_since = time.time()
+                    elapsed = time.time() - stall_since
+                    if stall_timeout > 0 and elapsed >= stall_timeout:
+                        self.log(
+                            f"webdl {web_id} stalled at 0% for {int(elapsed)}s, aborting"
+                        )
+                        if hasattr(self.torbox, "delete_webdl"):
+                            self.torbox.delete_webdl(web_id)
+                        raise TimeoutError(
+                            f"webdl {web_id} stalled at 0% after {int(elapsed)}s"
+                        )
                 self.log(
                     f"waiting web_id={web_id} state={item.get('download_state') or item.get('status')} "
                     f"progress={item.get('progress')} size={sz}"
