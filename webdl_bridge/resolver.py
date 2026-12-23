@@ -8,7 +8,9 @@ import re
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 
 from webdl_bridge.http_utils import b64d, b64e, ext_of, fmt_size, host_of, http_get, log
 from webdl_bridge.meta import (
@@ -80,8 +82,19 @@ class StreamResolver:
             return True
 
     def mark_failed(self, link):
+        changed = False
         with self.state.lock:
             self.state.failed[link] = time.time()
+            stale_keys = [
+                k
+                for k, v in self.state.golden_cache.items()
+                if self.extract_bridge_link((v or {}).get("stream")) == link
+            ]
+            for k in stale_keys:
+                del self.state.golden_cache[k]
+                changed = True
+            if changed:
+                self.state.save_golden_cache()
 
     def set_progress(self, link, phase, pct=None):
         with self.state.lock:
@@ -252,6 +265,26 @@ class StreamResolver:
         r"(japon[eé]s|japanese|\bsub\b|subtitulad|\bvose\b|sub\s*esp|ingl[eé]s|english)",
         re.IGNORECASE,
     )
+    _GOLDEN_RES_RE = re.compile(
+        r"\b(1080p|2160p|4k|uhd|fhd|full\s*hd)\b",
+        re.IGNORECASE,
+    )
+    _DUAL_RE = re.compile(r"\b(dual|multi)\b", re.IGNORECASE)
+
+    @staticmethod
+    def _stream_text(st):
+        st = st or {}
+        hints = st.get("behaviorHints") or {}
+        return " ".join(
+            str(x)
+            for x in (
+                st.get("name") or "",
+                st.get("title") or "",
+                st.get("description") or "",
+                hints.get("filename") or "",
+            )
+            if x
+        )
 
     @staticmethod
     def _is_instant_stream(st):
@@ -270,35 +303,76 @@ class StreamResolver:
 
     @classmethod
     def _stream_lang_rank(cls, st):
-        st = st or {}
-        hints = st.get("behaviorHints") or {}
-        text = " ".join(
-            str(x)
-            for x in (
-                st.get("name") or "",
-                st.get("description") or "",
-                hints.get("filename") or "",
-            )
-            if x
-        )
-        return cls._audio_lang_rank(text)
+        return cls._audio_lang_rank(cls._stream_text(st))
 
     @classmethod
     def _is_spanish_stream(cls, st):
-        st = st or {}
-        hints = st.get("behaviorHints") or {}
-        text = " ".join(
-            str(x)
-            for x in (
-                st.get("name") or "",
-                st.get("description") or "",
-                hints.get("filename") or "",
-            )
-            if x
-        )
+        text = cls._stream_text(st)
         return any(flag in text for flag in cls._SPANISH_FLAGS) or bool(
             cls._SPANISH_RE.search(text)
         )
+
+    @classmethod
+    def _is_golden_stream(cls, st, require_dual=False):
+        if cls._stream_lang_rank(st) != 0:
+            return False
+        text = cls._stream_text(st)
+        if not cls._GOLDEN_RES_RE.search(text):
+            return False
+        if require_dual and not cls._DUAL_RE.search(text):
+            return False
+        if cls.extract_bridge_link(st) is not None and not cls._is_instant_stream(st):
+            return False
+        return True
+
+    def _is_golden_url_valid(self, url, timeout=3):
+        if not url or not str(url).startswith("http"):
+            return False
+
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        opener = urllib.request.build_opener(_NoRedirect)
+        headers = {"User-Agent": self.settings.ua}
+        for method, extra_headers in (("HEAD", {}), ("GET", {"Range": "bytes=0-0"})):
+            req = urllib.request.Request(
+                url, method=method, headers={**headers, **extra_headers}
+            )
+            try:
+                with opener.open(req, timeout=timeout) as resp:
+                    code = getattr(resp, "status", None)
+                    if code is None:
+                        code = resp.getcode()
+                    return 200 <= code < 400
+            except urllib.error.HTTPError as e:
+                if 300 <= e.code < 400:
+                    return True
+                if method == "HEAD" and e.code == 405:
+                    continue
+                return False
+            except Exception:
+                return False
+        return False
+
+    def _save_golden_if_eligible(self, key, result):
+        if not result:
+            return
+        top = result[0]
+        if not self._is_golden_stream(
+            top, require_dual=self.settings.golden_require_dual
+        ):
+            return
+        with self.state.lock:
+            self.state.golden_cache[key] = {"ts": time.time(), "stream": top}
+            if len(self.state.golden_cache) > 2000:
+                oldest = sorted(
+                    self.state.golden_cache.items(),
+                    key=lambda kv: (kv[1] or {}).get("ts", 0),
+                )
+                for old_k, _ in oldest[: len(self.state.golden_cache) - 2000]:
+                    del self.state.golden_cache[old_k]
+            self.state.save_golden_cache()
 
     def resolve_fallback(self, failed_link, ep_ctx, req_id, max_mirrors=2):
         """Try instant webdl-bridge mirrors, then Perfil 1 torrents, then hoster downloads."""
@@ -310,6 +384,11 @@ class StreamResolver:
             or (parts[0] != "tmdb" and len(parts) >= 3)
         )
         media_type = "series" if is_series else "movie"
+        gkey = f"{media_type}:{req_id}"
+        with self.state.lock:
+            if gkey in self.state.golden_cache:
+                del self.state.golden_cache[gkey]
+                self.state.save_golden_cache()
 
         try:
             streams = self.streams_for(media_type, req_id, allow_fallback=False)
@@ -522,6 +601,38 @@ class StreamResolver:
         return (2, False)
 
     def streams_for(self, media_type, req_id, *, allow_fallback=True):
+        golden_key = f"{media_type}:{req_id}"
+        if allow_fallback and self.settings.golden_cache_ttl > 0:
+            with self.state.lock:
+                gentry = self.state.golden_cache.get(golden_key)
+            if isinstance(gentry, dict) and gentry.get("stream"):
+                gstream = gentry["stream"]
+                gts = gentry.get("ts", 0)
+                blink = self.extract_bridge_link(gstream)
+                invalid_reason = None
+                if time.time() - gts >= self.settings.golden_cache_ttl:
+                    invalid_reason = "expired"
+                elif not self._is_golden_stream(
+                    gstream, require_dual=self.settings.golden_require_dual
+                ):
+                    invalid_reason = "criteria"
+                elif blink is not None and self.is_failed(blink):
+                    invalid_reason = "failed"
+                elif blink is None and not self._is_golden_url_valid(
+                    gstream.get("url") or ""
+                ):
+                    invalid_reason = "dead url"
+                if invalid_reason is None:
+                    self.log(f"golden cache hit for {golden_key}")
+                    return [gstream]
+                self.log(
+                    f"golden cache invalidated ({invalid_reason}) for {golden_key}"
+                )
+                with self.state.lock:
+                    if golden_key in self.state.golden_cache:
+                        del self.state.golden_cache[golden_key]
+                        self.state.save_golden_cache()
+
         with self.state.lock:
             cached = self.state.stream_cache.get((media_type, req_id))
             if cached and (time.time() - cached[0] < self.settings.stream_ttl):
@@ -822,7 +933,11 @@ class StreamResolver:
                 self.log(
                     f"streams_for torrent-first fallback for {media_type}/{req_id}: {len(fb)} stream(s)"
                 )
+                if self.settings.golden_cache_ttl > 0:
+                    self._save_golden_if_eligible(golden_key, fb)
                 return fb
+        if allow_fallback and self.settings.golden_cache_ttl > 0:
+            self._save_golden_if_eligible(golden_key, streams)
         return streams
 
     @staticmethod

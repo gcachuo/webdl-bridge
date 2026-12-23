@@ -108,6 +108,8 @@ class Settings:
     hls_remux_timeout: int
     torbox_unsupported_hosts: set
     webdl_stall_timeout: int
+    golden_cache_ttl: int
+    golden_require_dual: bool
     ua: str = "webdl-bridge/1.0"
     playable: tuple = (".mkv", ".mp4", ".avi", ".m4v", ".ts", ".mov", ".wmv", ".webm")
     archive: tuple = (".rar", ".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".001")
@@ -133,6 +135,10 @@ class Settings:
     @property
     def state_file(self):
         return os.path.join(self.data_dir, "links.json")
+
+    @property
+    def golden_cache_file(self):
+        return os.path.join(self.data_dir, "golden_cache.json")
 
 
 def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
@@ -213,6 +219,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         hls_remux_timeout=int(env.get("HLS_REMUX_TIMEOUT", "180")),
         torbox_unsupported_hosts=_env_hosts(env, "TORBOX_UNSUPPORTED_HOSTS", "voe.sx"),
         webdl_stall_timeout=int(env.get("WEBDL_STALL_TIMEOUT", "180")),
+        golden_cache_ttl=int(env.get("GOLDEN_CACHE_TTL", "604800")),
+        golden_require_dual=env.get("GOLDEN_REQUIRE_DUAL", "false").lower() == "true",
         streamtape_hosts=st_hosts,
         streamtape_cdn_host_res=st_cdn_res,
         voe_hosts=voe_hosts,

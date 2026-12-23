@@ -275,6 +275,7 @@ def make_handler(app):
 def run_server(app):
     """Initialize state, background threads, and start ThreadingHTTPServer."""
     app.state.load_links()
+    app.state.load_golden_cache()
     app.torbox.cleanup_scratch()
     threading.Thread(target=app.torbox.janitor, daemon=True).start()
     if app.settings.jellyfin_url and app.settings.jellyfin_api_key:

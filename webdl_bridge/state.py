@@ -20,6 +20,7 @@ class BridgeState:
         self.jobs = {}              # link -> threading.Event
         self.extract_locks = {}     # web_id -> threading.Lock
         self.stream_cache = {}      # req_id -> (ts, streams)
+        self.golden_cache = {}      # "type:req_id" -> {"ts": float, "stream": dict}
         self.failed = {}            # link -> ts of permanent resolve failure
         self.meta_cache = {}        # (media_type, ext_id) -> (ts, meta)
         self.caps_cache = {}        # indexer -> (ts, {"tv_available": bool, "supports_ep": bool})
@@ -55,6 +56,27 @@ class BridgeState:
         with open(tmp, "w") as f:
             json.dump(self.links, f, indent=2)
         os.replace(tmp, state_file)
+
+    def load_golden_cache(self):
+        cache_file = self.settings.golden_cache_file
+        if os.path.exists(cache_file):
+            try:
+                with open(cache_file) as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    self.golden_cache = data
+                else:
+                    self.log("load_golden_cache error: root is not a dict")
+            except Exception as e:
+                self.log(f"load_golden_cache error: {e}")
+
+    def save_golden_cache(self):
+        os.makedirs(self.settings.data_dir, exist_ok=True)
+        cache_file = self.settings.golden_cache_file
+        tmp = cache_file + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(dict(self.golden_cache), f, indent=2)
+        os.replace(tmp, cache_file)
 
     def shutdown(self, wait=True):
         self.pool.shutdown(wait=wait)
