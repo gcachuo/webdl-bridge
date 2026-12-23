@@ -270,6 +270,14 @@ class StreamResolver:
         re.IGNORECASE,
     )
     _DUAL_RE = re.compile(r"\b(dual|multi)\b", re.IGNORECASE)
+    _EXPLICIT_SPANISH_FLAGS = ("🇲🇽", "🇪🇸", "🇦🇷", "🇨🇴", "🇻🇪")
+    _EXPLICIT_SPANISH_AUDIO_RE = re.compile(
+        r"(latino|espa[ñn]ol|castellano|\blat\b|\besp\b)", re.IGNORECASE
+    )
+    _PART_NUM_RE = re.compile(
+        r"\b(?:parte?|pt\.?)\s*([0-9]{1,2}|i{1,3}|iv|v)\b", re.IGNORECASE
+    )
+    _ROMAN_PART = {"i": 1, "ii": 2, "iii": 3, "iv": 4, "v": 5}
 
     @staticmethod
     def _stream_text(st):
@@ -313,10 +321,40 @@ class StreamResolver:
         )
 
     @classmethod
+    def _extract_part_numbers(cls, text):
+        nums = set()
+        for m in cls._PART_NUM_RE.finditer(str(text or "")):
+            tok = m.group(1).lower()
+            if tok.isdigit():
+                nums.add(int(tok))
+            elif tok in cls._ROMAN_PART:
+                nums.add(cls._ROMAN_PART[tok])
+        return nums
+
+    @classmethod
+    def _part_number_mismatch(cls, titles, st):
+        expected = set()
+        for t in titles or ():
+            expected.update(cls._extract_part_numbers(t))
+        if not expected:
+            return False
+        actual = cls._extract_part_numbers(cls._stream_text(st))
+        if not actual:
+            return False
+        return not (expected & actual)
+
+    @classmethod
     def _is_golden_stream(cls, st, require_dual=False):
-        if cls._stream_lang_rank(st) != 0:
+        if cls._stream_lang_rank(st) >= 2:
             return False
         text = cls._stream_text(st)
+        has_spanish_flag = any(f in text for f in cls._EXPLICIT_SPANISH_FLAGS)
+        has_spanish_word = bool(cls._EXPLICIT_SPANISH_AUDIO_RE.search(text))
+        is_sub_spanish = bool(
+            re.search(r"sub\s*espa[ñn]ol|espa[ñn]ol\s*sub", text, re.IGNORECASE)
+        )
+        if not (has_spanish_flag or (has_spanish_word and not is_sub_spanish)):
+            return False
         if not cls._GOLDEN_RES_RE.search(text):
             return False
         if require_dual and not cls._DUAL_RE.search(text):
@@ -433,10 +471,22 @@ class StreamResolver:
         aio_streams = (
             self.fetch_aiostreams_streams(media_type, req_id, base_url=fallback_base) or []
         )
+        titles = []
+        if self.meta is not None:
+            try:
+                ext_id = ":".join(parts[:2]) if parts[0] == "tmdb" and len(parts) >= 2 else parts[0]
+                m = self.meta.cinemeta_meta(media_type, ext_id) or {}
+                t_name = m.get("name") or m.get("title") or ""
+                t_orig = m.get("original_name") or ""
+                titles = [t_orig, t_name] if (t_orig and t_orig != t_name) else ([t_name] if t_name else [])
+            except Exception:
+                titles = []
         spanish_aio = []
         other_aio = []
         for st in aio_streams:
             if self.extract_bridge_link(st) is not None:
+                continue
+            if self._part_number_mismatch(titles, st):
                 continue
             url = (st or {}).get("url") or ""
             if not url.startswith("http"):
@@ -928,7 +978,12 @@ class StreamResolver:
                 )
                 or []
             )
-            fb = [st for st in fb if self.extract_bridge_link(st) is None]
+            fb = [
+                st
+                for st in fb
+                if self.extract_bridge_link(st) is None
+                and not self._part_number_mismatch(titles, st)
+            ]
             if fb and (not streams or any(self._is_spanish_stream(st) for st in fb)):
                 self.log(
                     f"streams_for torrent-first fallback for {media_type}/{req_id}: {len(fb)} stream(s)"
