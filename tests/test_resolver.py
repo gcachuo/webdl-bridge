@@ -547,6 +547,219 @@ class TestStreamResolver(unittest.TestCase):
         kind, target = resolver.resolve_fallback("https://voe.sx/e/dead", "tt1355642:1:1", "tt1355642:1:1")
         self.assertEqual((kind, target), ("redirect", "https://cdn/sub.mp4"))
 
+    def test_is_golden_stream_filters_resolution_lang_dual_and_instant(self):
+        from webdl_bridge.http_utils import b64e
+
+        tok = b64e("https://voe.sx/e/abc|tt1:1:1|tt1:1:1")
+        good_bridge = {
+            "name": "[TB+] ⚡\nWebDL\nlamovie",
+            "title": "Movie (2024) 1080p Español Latino",
+            "url": f"http://localhost:4700/r/{tok}",
+        }
+        good_dual = {
+            "name": "[TB+] ⚡\nComet",
+            "description": "Movie 2024 1080p Dual Latino",
+            "url": "https://cdn.example/dual.mkv",
+        }
+        low_res = {
+            "name": "[TB+] ⚡\nWebDL\nlamovie",
+            "title": "Movie (2024) 720p Español Latino",
+            "url": f"http://localhost:4700/r/{tok}",
+        }
+        sub_only = {
+            "name": "[TB+] ⚡\nWebDL\nlamovie",
+            "title": "Movie (2024) 1080p Japonés Sub",
+            "url": f"http://localhost:4700/r/{tok}",
+        }
+        pending_bridge = {
+            "name": "[TB] ⏳\nWebDL\nlamovie",
+            "title": "Movie (2024) 1080p Español Latino",
+            "url": f"http://localhost:4700/r/{tok}",
+        }
+        failed_bridge = {
+            "name": "[TB] ⚠\nWebDL\nlamovie",
+            "title": "Movie (2024) 1080p Español Latino",
+            "url": f"http://localhost:4700/r/{tok}",
+        }
+        self.assertTrue(StreamResolver._is_golden_stream(good_bridge))
+        self.assertFalse(StreamResolver._is_golden_stream(good_bridge, require_dual=True))
+        self.assertTrue(StreamResolver._is_golden_stream(good_dual, require_dual=True))
+        self.assertFalse(StreamResolver._is_golden_stream(low_res))
+        self.assertFalse(StreamResolver._is_golden_stream(sub_only))
+        self.assertFalse(StreamResolver._is_golden_stream(pending_bridge))
+        self.assertFalse(StreamResolver._is_golden_stream(failed_bridge))
+
+    def test_golden_cache_hit_and_invalidations(self):
+        import tempfile
+        import time
+        from unittest import mock
+        from webdl_bridge.http_utils import b64e
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = load_settings(
+                {
+                    "TORBOX_API": "tb",
+                    "JACKETT_APIKEY": "jk",
+                    "INDEXERS": "ix1",
+                    "DATA_DIR": tmp,
+                    "GOLDEN_CACHE_TTL": "3600",
+                    "GOLDEN_REQUIRE_DUAL": "false",
+                }
+            )
+            state = BridgeState(settings)
+            meta = mock.Mock()
+            meta.cinemeta_meta.return_value = {"name": ""}
+            resolver = StreamResolver(
+                settings, state, _StubDirect(), meta, None, _StubTorbox(), log_fn=lambda _m: None
+            )
+            link = "https://voe.sx/e/golden1"
+            tok = b64e(f"{link}|tt999:1:1|tt999:1:1")
+            st = {
+                "name": "[TB+] ⚡\nWebDL\nlamovie",
+                "title": "Show 1080p Español Latino",
+                "url": f"http://localhost:4700/r/{tok}",
+            }
+            # 1) Fresh hit skips meta/torznab completely
+            state.golden_cache["series:tt999:1:1"] = {"ts": time.time(), "stream": st}
+            out = resolver.streams_for("series", "tt999:1:1")
+            self.assertEqual(out, [st])
+            meta.cinemeta_meta.assert_not_called()
+
+            # 2) Expired entry is deleted and triggers fresh lookup
+            state.golden_cache["series:tt999:1:1"] = {"ts": time.time() - 7200, "stream": st}
+            out = resolver.streams_for("series", "tt999:1:1")
+            self.assertEqual(out, [])
+            self.assertNotIn("series:tt999:1:1", state.golden_cache)
+            self.assertEqual(meta.cinemeta_meta.call_count, 1)
+
+            # 3) Failed link is invalidated on read
+            state.golden_cache["series:tt999:1:1"] = {"ts": time.time(), "stream": st}
+            state.failed[link] = time.time()
+            out = resolver.streams_for("series", "tt999:1:1")
+            self.assertEqual(out, [])
+            self.assertNotIn("series:tt999:1:1", state.golden_cache)
+            state.failed.clear()
+
+            # 4) Toggle require_dual=True invalidates non-dual entry
+            state.golden_cache["series:tt999:1:1"] = {"ts": time.time(), "stream": st}
+            settings.golden_require_dual = True
+            out = resolver.streams_for("series", "tt999:1:1")
+            self.assertEqual(out, [])
+            self.assertNotIn("series:tt999:1:1", state.golden_cache)
+
+    def test_mark_failed_and_resolve_fallback_invalidate_golden_cache(self):
+        import tempfile
+        import time
+        from webdl_bridge.http_utils import b64e
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = load_settings(
+                {"TORBOX_API": "tb", "JACKETT_APIKEY": "jk", "INDEXERS": "ix1", "DATA_DIR": tmp}
+            )
+            state = BridgeState(settings)
+            resolver = StreamResolver(
+                settings, state, _StubDirect(), None, None, _StubTorbox(), log_fn=lambda _m: None
+            )
+            link = "https://voe.sx/e/deadgold"
+            tok = b64e(f"{link}|tt555:1:1|tt555:1:1")
+            st = {
+                "name": "[TB+] ⚡\nWebDL\nlamovie",
+                "title": "Show 1080p Español Latino",
+                "url": f"http://localhost:4700/r/{tok}",
+            }
+            state.golden_cache["series:tt555:1:1"] = {"ts": time.time(), "stream": st}
+            resolver.mark_failed(link)
+            self.assertNotIn("series:tt555:1:1", state.golden_cache)
+
+            state.golden_cache["series:tt555:1:2"] = {"ts": time.time(), "stream": st}
+            resolver.streams_for = lambda _mt, _rid, **_kw: []
+            resolver.fetch_aiostreams_streams = lambda _mt, _rid, **_kw: []
+            resolver.resolve_fallback("https://voe.sx/e/other", "tt555:1:2", "tt555:1:2")
+            self.assertNotIn("series:tt555:1:2", state.golden_cache)
+
+    def test_golden_url_valid_probe_and_dead_url_invalidation(self):
+        import tempfile
+        import time
+        import urllib.error
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = load_settings(
+                {"TORBOX_API": "tb", "JACKETT_APIKEY": "jk", "INDEXERS": "ix1", "DATA_DIR": tmp}
+            )
+            state = BridgeState(settings)
+            meta = mock.Mock()
+            meta.cinemeta_meta.return_value = {"name": ""}
+            resolver = StreamResolver(
+                settings, state, _StubDirect(), meta, None, _StubTorbox(), log_fn=lambda _m: None
+            )
+            ext_st = {
+                "name": "[TB+] ⚡\nComet",
+                "description": "Show 1080p Dual Latino",
+                "url": "https://cdn.example/video.mkv",
+            }
+
+            class _Resp:
+                status = 200
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            opener = mock.Mock()
+            with mock.patch("webdl_bridge.resolver.urllib.request.build_opener", return_value=opener):
+                # 200 OK
+                opener.open.return_value = _Resp()
+                self.assertTrue(resolver._is_golden_url_valid("https://cdn.example/v.mkv"))
+                # 302 Redirect
+                opener.open.side_effect = urllib.error.HTTPError("u", 302, "Found", {}, None)
+                self.assertTrue(resolver._is_golden_url_valid("https://cdn.example/v.mkv"))
+                # 405 HEAD -> GET Range 200
+                opener.open.side_effect = [
+                    urllib.error.HTTPError("u", 405, "Method Not Allowed", {}, None),
+                    _Resp(),
+                ]
+                self.assertTrue(resolver._is_golden_url_valid("https://cdn.example/v.mkv"))
+                # 404 / 403 / 500 / network error -> False
+                for code in (404, 403, 500):
+                    opener.open.side_effect = urllib.error.HTTPError("u", code, "Err", {}, None)
+                    self.assertFalse(resolver._is_golden_url_valid("https://cdn.example/v.mkv"))
+                opener.open.side_effect = TimeoutError("timeout")
+                self.assertFalse(resolver._is_golden_url_valid("https://cdn.example/v.mkv"))
+
+            # Dead external URL in streams_for invalidates cache and re-resolves
+            state.golden_cache["movie:tt777"] = {"ts": time.time(), "stream": ext_st}
+            with mock.patch.object(resolver, "_is_golden_url_valid", return_value=False):
+                out = resolver.streams_for("movie", "tt777")
+            self.assertEqual(out, [])
+            self.assertNotIn("movie:tt777", state.golden_cache)
+            self.assertEqual(meta.cinemeta_meta.call_count, 1)
+
+    def test_state_golden_cache_persistence_and_corrupt_json(self):
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = load_settings(
+                {"TORBOX_API": "tb", "JACKETT_APIKEY": "jk", "INDEXERS": "ix1", "DATA_DIR": tmp}
+            )
+            s1 = BridgeState(settings, log_fn=lambda _m: None)
+            s1.golden_cache["movie:tt1"] = {"ts": 123.0, "stream": {"name": "ok"}}
+            s1.save_golden_cache()
+            self.assertTrue(os.path.exists(settings.golden_cache_file))
+
+            s2 = BridgeState(settings, log_fn=lambda _m: None)
+            s2.load_golden_cache()
+            self.assertEqual(s2.golden_cache, s1.golden_cache)
+
+            with open(settings.golden_cache_file, "w") as f:
+                f.write("{corrupt-json")
+            s3 = BridgeState(settings, log_fn=lambda _m: None)
+            s3.load_golden_cache()
+            self.assertEqual(s3.golden_cache, {})
+
 
 if __name__ == "__main__":
     unittest.main()
