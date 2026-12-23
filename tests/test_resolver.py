@@ -760,6 +760,59 @@ class TestStreamResolver(unittest.TestCase):
             s3.load_golden_cache()
             self.assertEqual(s3.golden_cache, {})
 
+    def test_golden_rejects_portuguese_dual_and_requires_explicit_spanish_dual(self):
+        pt_br_dual = {
+            "name": "1080p • WEB-DL\nDual Audio\nComet",
+            "behaviorHints": {
+                "filename": "Batman - A Queda do Morcego - Parte 1 2026 WEB-DL 1080p x264 DUAL 5.1.mkv"
+            },
+            "url": "https://cdn.example/ptbr.mkv",
+        }
+        latino_single = {
+            "name": "[TB+] ⚡\nWebDL\nlamovie",
+            "title": "Movie (2026) 1080p Español Latino",
+            "url": "https://cdn.example/lat.mkv",
+        }
+        sub_esp_dual = {
+            "name": "[TB+] ⚡\nComet",
+            "description": "Movie 2026 1080p Dual Sub Español",
+            "url": "https://cdn.example/sub.mkv",
+        }
+        latino_dual = {
+            "name": "[TB+] ⚡\nComet",
+            "description": "Movie 2026 1080p Español Latino Dual",
+            "url": "https://cdn.example/lat-dual.mkv",
+        }
+        latino_multi = {
+            "name": "[TB+] ⚡\nComet",
+            "description": "Movie 2026 1080p Latino Multi",
+            "url": "https://cdn.example/lat-multi.mkv",
+        }
+        settings = load_settings(
+            {"TORBOX_API": "tb", "JACKETT_APIKEY": "jk", "INDEXERS": "ix1"}
+        )
+        self.assertTrue(settings.golden_require_dual)
+        self.assertFalse(StreamResolver._is_golden_stream(pt_br_dual, require_dual=True))
+        self.assertFalse(StreamResolver._is_golden_stream(pt_br_dual, require_dual=False))
+        self.assertFalse(StreamResolver._is_golden_stream(latino_single, require_dual=True))
+        self.assertFalse(StreamResolver._is_golden_stream(sub_esp_dual, require_dual=True))
+        self.assertTrue(StreamResolver._is_golden_stream(latino_dual, require_dual=True))
+        self.assertTrue(StreamResolver._is_golden_stream(latino_multi, require_dual=True))
+
+    def test_part_number_mismatch_filters_wrong_part_but_allows_other_lang(self):
+        titles = ["Batman: Knightfall Parte 2: Knightquest"]
+        part1 = {"behaviorHints": {"filename": "Batman - A Queda do Morcego - Parte 1 2026 WEB-DL 1080p DUAL.mkv"}}
+        part1_roman = {"behaviorHints": {"filename": "Batman Knightfall Part I 2026 1080p.mkv"}}
+        part2 = {"behaviorHints": {"filename": "Batman Knightfall Part 2 2026 1080p PT-BR.mkv"}}
+        part2_roman = {"behaviorHints": {"filename": "Batman Knightfall Parte II 2026 1080p.mkv"}}
+        no_part = {"behaviorHints": {"filename": "Batman Knightfall 2026 1080p.mkv"}}
+        self.assertTrue(StreamResolver._part_number_mismatch(titles, part1))
+        self.assertTrue(StreamResolver._part_number_mismatch(titles, part1_roman))
+        self.assertFalse(StreamResolver._part_number_mismatch(titles, part2))
+        self.assertFalse(StreamResolver._part_number_mismatch(titles, part2_roman))
+        self.assertFalse(StreamResolver._part_number_mismatch(titles, no_part))
+        self.assertFalse(StreamResolver._part_number_mismatch(["Batman Begins"], part1))
+
 
 if __name__ == "__main__":
     unittest.main()

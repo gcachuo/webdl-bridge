@@ -220,7 +220,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         torbox_unsupported_hosts=_env_hosts(env, "TORBOX_UNSUPPORTED_HOSTS", "voe.sx"),
         webdl_stall_timeout=int(env.get("WEBDL_STALL_TIMEOUT", "180")),
         golden_cache_ttl=int(env.get("GOLDEN_CACHE_TTL", "604800")),
-        golden_require_dual=env.get("GOLDEN_REQUIRE_DUAL", "false").lower() == "true",
+        golden_require_dual=env.get("GOLDEN_REQUIRE_DUAL", "true").lower() == "true",
         streamtape_hosts=st_hosts,
         streamtape_cdn_host_res=st_cdn_res,
         voe_hosts=voe_hosts,
