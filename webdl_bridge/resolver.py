@@ -516,6 +516,59 @@ class StreamResolver:
 
         return None, None
 
+    def _warm_candidates(self, next_id, streams, max_attempts=3):
+        cands = []
+        sub_cands = []
+        seen = set()
+        for st in streams or ():
+            link = self.extract_bridge_link(st)
+            if not link:
+                continue
+            if self.torbox.is_resolver(link):
+                with self.state.lock:
+                    gate_to = (self.state.links.get(link) or {}).get("gate_to")
+                if gate_to:
+                    link = gate_to
+            if link in seen or self.is_failed(link):
+                continue
+            seen.add(link)
+            entry = (st, link)
+            if self._stream_lang_rank(st) >= 2:
+                sub_cands.append(entry)
+            else:
+                cands.append(entry)
+
+        attempts = 0
+        for st, link in cands + sub_cands:
+            if attempts >= max_attempts:
+                break
+            if self.direct.input_host(link) is not None:
+                attempts += 1
+                direct_url = self.direct.try_direct(link)
+                if direct_url:
+                    self.log(f"prefetch-next {next_id}: direct ready {link[:80]}")
+                    return True
+                h = host_of(link)
+                if any(
+                    h == u or h.endswith("." + u)
+                    for u in self.settings.torbox_unsupported_hosts
+                ):
+                    self.mark_failed(link)
+                    continue
+            elif "[TB+] ⚡" in (st.get("name") or ""):
+                self.log(f"prefetch-next {next_id}: already cached, skipping")
+                return True
+            else:
+                attempts += 1
+            try:
+                self.log(f"prefetch-next {next_id}: warming {link[:80]}")
+                kind, _ = self.do_resolve(link, next_id)
+                self.log(f"prefetch-next {next_id}: ready ({kind})")
+                return True
+            except Exception as ex:
+                self.log(f"prefetch-next {next_id}: cand failed {link[:80]}: {ex}")
+        return False
+
     def prefetch_next_episode(self, req_id):
         if not self.settings.prefetch_next or not req_id or req_id.count(":") != 2:
             return
@@ -538,45 +591,20 @@ class StreamResolver:
         def _warm():
             try:
                 ranked = self.fetch_ranked_next_streams(next_id)
-                if ranked is not None:
-                    for idx, st in enumerate(ranked):
-                        link = self.extract_bridge_link(st)
-                        if not link:
-                            if idx == 0:
-                                self.log(f"prefetch-next {next_id}: stream[0] is external addon, skipping")
-                                return
-                            continue
-                        if self.torbox.is_resolver(link):
-                            with self.state.lock:
-                                gate_to = (self.state.links.get(link) or {}).get("gate_to")
-                            if gate_to:
-                                link = gate_to
-                        if self.is_failed(link):
-                            continue
-                        if "[TB+] ⚡" in (st.get("name") or ""):
-                            self.log(f"prefetch-next {next_id}: stream[{idx}] already cached, skipping")
-                            return
-                        self.log(f"prefetch-next {next_id}: warming stream[{idx}] {link[:80]}")
-                        kind, _ = self.do_resolve(link, next_id)
-                        self.log(f"prefetch-next {next_id}: ready ({kind})")
+                if ranked:
+                    if (
+                        self.extract_bridge_link(ranked[0]) is None
+                        and self._is_spanish_stream(ranked[0])
+                    ):
+                        self.log(
+                            f"prefetch-next {next_id}: stream[0] is spanish external addon, skipping"
+                        )
                         return
-                    return
+                    if self._warm_candidates(next_id, ranked):
+                        return
 
-                streams = self.streams_for("series", next_id)
-                for st in streams:
-                    cand_link = self.extract_bridge_link(st)
-                    if not cand_link:
-                        continue
-                    tier, _ = self.item_ready_state({"link": cand_link})
-                    if tier == 3 or self.is_failed(cand_link):
-                        continue
-                    if tier == 0:
-                        self.log(f"prefetch-next {next_id}: already ready (tier=0), skipping")
-                        return
-                    self.log(f"prefetch-next {next_id}: warming {cand_link[:80]}")
-                    kind, _ = self.do_resolve(cand_link, next_id)
-                    self.log(f"prefetch-next {next_id}: ready ({kind})")
-                    return
+                streams = self.streams_for("series", next_id, allow_fallback=False)
+                self._warm_candidates(next_id, streams)
             except Exception as ex:
                 self.log(f"prefetch-next {next_id} failed: {ex}")
 
