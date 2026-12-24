@@ -813,6 +813,86 @@ class TestStreamResolver(unittest.TestCase):
         self.assertFalse(StreamResolver._part_number_mismatch(titles, no_part))
         self.assertFalse(StreamResolver._part_number_mismatch(["Batman Begins"], part1))
 
+    def test_prefetch_next_external_non_spanish_falls_back_to_streams_for(self):
+        from unittest import mock
+
+        settings = load_settings(
+            {"TORBOX_API": "tb", "JACKETT_APIKEY": "jk", "INDEXERS": "ix1", "PREFETCH_NEXT": "true"}
+        )
+        state = BridgeState(settings)
+        state.prefetch_pool = mock.Mock()
+        state.prefetch_pool.submit = lambda fn: fn()
+        resolver = StreamResolver(
+            settings, state, _StubDirect(), None, None, _StubTorbox(), log_fn=lambda _m: None
+        )
+        resolver.resolve_next_episode_id = lambda _rid: "tt1:1:2"
+        resolver.fetch_ranked_next_streams = lambda _nid: [
+            {"name": "Comet", "description": "Show 1080p English", "url": "https://ext/en.mkv"}
+        ]
+        resolver.streams_for = mock.Mock(return_value=[])
+        resolver.prefetch_next_episode("tt1:1:1")
+        resolver.streams_for.assert_called_once_with("series", "tt1:1:2", allow_fallback=False)
+
+    def test_prefetch_next_skips_spanish_external_addon(self):
+        from unittest import mock
+
+        settings = load_settings(
+            {"TORBOX_API": "tb", "JACKETT_APIKEY": "jk", "INDEXERS": "ix1", "PREFETCH_NEXT": "true"}
+        )
+        state = BridgeState(settings)
+        state.prefetch_pool = mock.Mock()
+        state.prefetch_pool.submit = lambda fn: fn()
+        resolver = StreamResolver(
+            settings, state, _StubDirect(), None, None, _StubTorbox(), log_fn=lambda _m: None
+        )
+        resolver.resolve_next_episode_id = lambda _rid: "tt1:1:2"
+        resolver.fetch_ranked_next_streams = lambda _nid: [
+            {"name": "Comet", "description": "Show 1080p Español Latino", "url": "https://ext/lat.mkv"}
+        ]
+        resolver.streams_for = mock.Mock(return_value=[])
+        resolver.prefetch_next_episode("tt1:1:1")
+        resolver.streams_for.assert_not_called()
+
+    def test_warm_candidates_advances_past_dead_direct_and_failed_mirror(self):
+        from webdl_bridge.http_utils import b64e
+
+        settings = load_settings(
+            {
+                "TORBOX_API": "tb",
+                "JACKETT_APIKEY": "jk",
+                "INDEXERS": "ix1",
+                "TORBOX_UNSUPPORTED_HOSTS": "voe.sx",
+            }
+        )
+        state = BridgeState(settings)
+        direct = _StubDirect()
+        direct.input_host = lambda link: "voe.sx" if "voe.sx" in link else None
+        direct.try_direct = lambda _link: None
+        resolver = StreamResolver(
+            settings, state, direct, None, None, _StubTorbox(), log_fn=lambda _m: None
+        )
+        voe_link = "https://voe.sx/e/dead"
+        mega_link = "https://mega.nz/file/bad"
+        mf_link = "https://www.mediafire.com/file/ok"
+        streams = [
+            {"name": "[TB+] ⚡\nWebDL", "title": "Show Latino VOE", "url": f"http://x/r/{b64e(voe_link + '||')}"},
+            {"name": "[TB] ⏳\nWebDL", "title": "Show Latino MEGA", "url": f"http://x/r/{b64e(mega_link + '||')}"},
+            {"name": "[TB] ⏳\nWebDL", "title": "Show Latino MF", "url": f"http://x/r/{b64e(mf_link + '||')}"},
+        ]
+        called = []
+
+        def fake_do_resolve(link, _ctx):
+            called.append(link)
+            if link == mega_link:
+                raise RuntimeError("HTTP 500 invalid mega link")
+            return ("file", (1, "ok.mp4", "/tmp/ok.mp4", 10))
+
+        resolver.do_resolve = fake_do_resolve
+        ok = resolver._warm_candidates("tt1:1:2", streams, max_attempts=3)
+        self.assertTrue(ok)
+        self.assertTrue(resolver.is_failed(voe_link))
+        self.assertEqual(called, [mega_link, mf_link])
+
 
 if __name__ == "__main__":
     unittest.main()
