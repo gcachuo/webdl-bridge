@@ -132,19 +132,7 @@ def make_handler(app):
                     if req_id:
                         with app.state.lock:
                             app.state.active_req_ids[req_id] = link
-                    ua = (self.headers.get("User-Agent") or "").lower()
-                    is_probe = "lavf" in ua or "ffprobe" in ua or "ffmpeg" in ua
-                    ph = app.resolver.render_placeholder(
-                        link, target.split(":", 1)[1], is_probe=is_probe
-                    )
-                    if ph:
-                        return self._serve_placeholder(ph)
-                    return self._send(
-                        503,
-                        target.encode(),
-                        "text/plain",
-                        {"Retry-After": "10", "Cache-Control": "no-store"},
-                    )
+                    return self._serve_downloading(link, target)
                 fb_kind, fb_target = app.resolver.resolve_fallback(link, ctx or None, req_id)
                 if fb_kind == "redirect":
                     with app.state.lock:
@@ -156,13 +144,7 @@ def make_handler(app):
                     web_id, fn, fpath, size = fb_target
                     return self._serve_file(web_id, fpath, fn, size)
                 if isinstance(fb_target, str) and fb_target.startswith("downloading:"):
-                    ua = (self.headers.get("User-Agent") or "").lower()
-                    is_probe = "lavf" in ua or "ffprobe" in ua or "ffmpeg" in ua
-                    ph = app.resolver.render_placeholder(
-                        link, fb_target.split(":", 1)[1], is_probe=is_probe
-                    )
-                    if ph:
-                        return self._serve_placeholder(ph)
+                    return self._serve_downloading(link, fb_target)
                 with app.state.lock:
                     app.state.active_req_ids.pop(req_id, None)
                 return self._send(502, f"resolve failed: {target}".encode(), "text/plain")
@@ -177,6 +159,28 @@ def make_handler(app):
                 return self._serve_file(web_id, fpath, fn, os.path.getsize(fpath))
 
             return self._send(404, b"not found", "text/plain")
+
+        def _serve_downloading(self, link, target_msg):
+            ua = (self.headers.get("User-Agent") or "").lower()
+            is_probe = "lavf" in ua or "ffprobe" in ua or "ffmpeg" in ua
+            if is_probe:
+                return self._send(
+                    503,
+                    target_msg.encode(),
+                    "text/plain",
+                    {"Retry-After": "10", "Cache-Control": "no-store"},
+                )
+            ph = app.resolver.render_placeholder(
+                link, target_msg.split(":", 1)[1], is_probe=False
+            )
+            if ph:
+                return self._serve_placeholder(ph)
+            return self._send(
+                503,
+                target_msg.encode(),
+                "text/plain",
+                {"Retry-After": "10", "Cache-Control": "no-store"},
+            )
 
         def _serve_placeholder(self, ph_path):
             size = os.path.getsize(ph_path)
