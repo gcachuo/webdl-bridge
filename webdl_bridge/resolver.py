@@ -119,7 +119,7 @@ class StreamResolver:
             if cached and (now - cached[0] < 10) and cached[1] == bkey and os.path.exists(cached[2]):
                 return cached[2]
 
-        key = hashlib.md5(f"{link}|{is_probe}|{phase}|{bucket}".encode()).hexdigest()[:12]
+        key = hashlib.md5(f"{link}|{is_probe}|{phase}|{bucket}|v2".encode()).hexdigest()[:12]
         out = f"/tmp/ph_{key}.mp4"
         if os.path.exists(out):
             return out
@@ -143,8 +143,8 @@ class StreamResolver:
                 f"drawtext=expansion=none{font_opt}:text='{esc(phase)}':"
                 f"fontcolor=white:fontsize=44:x=(w-text_w)/2:y=(h-text_h)/2"
             )
-        dur = "45" if is_probe else "60"
-        fps = "1" if is_probe else "0.2"
+        dur = "20"
+        fps = "10"
         tmp = f"{out}.{os.getpid()}.{threading.get_ident()}.tmp.mp4"
         try:
             subprocess.run(
@@ -154,6 +154,7 @@ class StreamResolver:
                     "-f", "lavfi", "-i", f"anullsrc=r=44100:cl=stereo:d={dur}",
                     "-vf", vf,
                     "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage", "-pix_fmt", "yuv420p",
+                    "-g", "10",
                     "-c:a", "aac", "-b:a", "32k", "-shortest",
                     "-movflags", "+faststart", tmp,
                 ],

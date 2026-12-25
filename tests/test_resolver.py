@@ -463,7 +463,9 @@ class TestStreamResolver(unittest.TestCase):
         cmd = captured["cmd"]
         tmp_path = cmd[-1]
         self.assertIn(f".{threading.get_ident()}.tmp.mp4", tmp_path)
-        self.assertIn("color=c=0x101018:s=1280x720:r=0.2:d=60", cmd)
+        self.assertIn("color=c=0x101018:s=1280x720:r=10:d=20", cmd)
+        self.assertIn("-g", cmd)
+        self.assertEqual(cmd[cmd.index("-g") + 1], "10")
         self.assertEqual(captured["timeout"], 20)
 
     def test_do_resolve_aborts_and_deletes_stalled_zero_progress_webdl(self):
